@@ -61,3 +61,24 @@ test('Antwort aus Hark landet beim Agenten, doppelte Zustellung zählt einmal', 
   assert.equal(gespeichert[0].quelle, 'hark');
   assert.ok(ansAgent.some(a => a.url === 'https://agent.example.org/hook' && a.body.includes('Danke, passt!')), 'Agent bekommt die Antwort');
 });
+
+test('sendeHark wiederholt nach 400 ohne Extras und meldet Hark-Fehler verständlich', async (t) => {
+  const echtesFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = echtesFetch; });
+  const bodies = [];
+  let antworten = [
+    new Response(JSON.stringify({ ok: false, error: 'Invalid payload', issues: [{ path: ['imageUrl'], message: 'Invalid url' }] }), { status: 400 }),
+    new Response(JSON.stringify({ ok: true, eventId: 'evt_1', delivered: 1 }), { status: 200 }),
+  ];
+  globalThis.fetch = async (url, init) => { bodies.push(JSON.parse(init.body)); return antworten.shift(); };
+  const daten = await hark.sendeHark('https://hark.fyi/hooks/whk_abcDEF123456', { titel: 'T', text: 'x', bild: 'https://relay.example.org/img/logo.png' });
+  assert.equal(daten.delivered, 1);
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[0].imageUrl, 'https://relay.example.org/img/logo.png');
+  assert.equal(bodies[1].imageUrl, undefined);
+
+  antworten = [new Response(JSON.stringify({ ok: false, error: 'Unknown webhook' }), { status: 404 })];
+  await assert.rejects(hark.sendeHark('https://hark.fyi/hooks/whk_abcDEF123456', { titel: 'T', text: 'x' }), /kennt diese Webhook-URL nicht/);
+  antworten = [new Response(JSON.stringify({ ok: true, delivered: 0, message: 'No paired devices' }), { status: 200 })];
+  await assert.rejects(hark.sendeHark('https://hark.fyi/hooks/whk_abcDEF123456', { titel: 'T', text: 'x' }), /No paired devices/);
+});
