@@ -1,6 +1,7 @@
 const express = require('express');
 const { db, logAudit } = require('../db');
 const { sendeAntwortMail, sendeRueckfrageMail } = require('../services/email');
+const { callbackToken, pruefeCallbackToken } = require('../services/hark');
 
 const router = express.Router();
 
@@ -161,7 +162,7 @@ const verarbeiteAgentAntwort = (req, res) => {
 
   // Nachricht prüfen und zugehörige Nutzer-Daten holen (inkl. user_replies)
   const msg = db.prepare(`
-    SELECT m.id, m.type, m.content, m.reply_content, m.user_replies, m.poke_profile_id, u.id as user_id, u.email, u.username, u.ntfy_topic, u.email_notifications, u.pushover_user_key
+    SELECT m.id, m.type, m.content, m.reply_content, m.user_replies, m.poke_profile_id, u.id as user_id, u.email, u.username, u.ntfy_topic, u.email_notifications, u.pushover_user_key, u.hark_url
     FROM messages m
     JOIN users u ON m.user_id = u.id
     WHERE m.id = ? AND m.reply_token = ?
@@ -239,6 +240,11 @@ const verarbeiteAgentAntwort = (req, res) => {
   
   const { sendePushUndMail } = require('../services/notify');
   const appUrl = require('../db').getSetting('app_url') || 'http://localhost:3000';
+  // Hark: ohne Buttons direkt aus der iPhone-Mitteilung antworten (Rückruf an /api/webhooks/hark-antwort/:id;
+  // nur mit öffentlicher https-Adresse der Instanz). Mit Buttons öffnet die Mitteilung das Dashboard.
+  const harkAntwort = !hasButtons && /^https:\/\//.test(appUrl)
+    ? { callbackUrl: `${appUrl.replace(/\/+$/, '')}/api/webhooks/hark-antwort/${msg.id}`, callbackToken: callbackToken(msg.id, token), correlationId: `nachricht-${msg.id}` }
+    : undefined;
   sendePushUndMail(msg, {
     betreff: hasButtons ? `Rückfrage von ${pokeName}` : `${pokeName} hat geantwortet`,
     inhalt: message,
@@ -247,6 +253,7 @@ const verarbeiteAgentAntwort = (req, res) => {
     ntfyTags: hasButtons ? ['question', 'robot'] : ['robot', 'envelope'],
     ntfyPriority: hasButtons ? 4 : 3,
     nurPush: true,
+    harkAntwort,
   }).catch(err => console.error('[yRelay] Fehler beim Senden der Push-Antwort:', err));
 
   logAudit(msg.user_id, 'poke_reply_received', { message_id: msg.id, has_buttons: hasButtons });
@@ -270,6 +277,42 @@ router.get('/fo-oauth/callback', async (req, res) => {
   }
 });
 
+// POST /api/webhooks/hark-antwort/:id - Hark meldet eine Antwort aus der iPhone-Mitteilung
+// (Authorization: Bearer <aus dem Reply-Token abgeleitetes Geheimnis>). Hark stellt mindestens einmal zu: eventId merken.
+router.post('/hark-antwort/:id', async (req, res) => {
+  const auth = String(req.get('authorization') || '');
+  const kandidat = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  const nachricht = db.prepare(`
+    SELECT m.id, m.content, m.reply_content, m.user_replies, m.reply_token, m.poke_profile_id, u.id as user_id, u.username, u.email
+    FROM messages m JOIN users u ON m.user_id = u.id
+    WHERE m.id = ? AND u.is_active = 1
+  `).get(req.params.id);
+  if (!nachricht || !pruefeCallbackToken(nachricht.id, nachricht.reply_token, kandidat)) {
+    return res.status(404).json({ fehler: 'Nachricht nicht gefunden oder Token ungültig.' });
+  }
+
+  const { eventId, status, text } = req.body || {};
+  // Nur Textantworten; abgelaufene oder abgebrochene Abfragen rufen nicht zurück
+  if (status !== 'replied' || typeof text !== 'string' || !text.trim()) return res.json({ ok: true, ignoriert: true });
+  const inhalt = text.trim().slice(0, 2000);
+  const event = typeof eventId === 'string' ? eventId.slice(0, 100) : null;
+
+  let bisher = [];
+  try { if (nachricht.user_replies) bisher = JSON.parse(nachricht.user_replies); } catch {}
+  if (event && bisher.some(a => a && a.hark_event === event)) return res.json({ ok: true, doppelt: true });
+  if (!nachricht.reply_content) return res.json({ ok: true, ignoriert: true });
+
+  try {
+    const { verarbeiteNutzerAntwort } = require('./messages');
+    await verarbeiteNutzerAntwort(nachricht, { id: nachricht.user_id, username: nachricht.username, email: nachricht.email }, inhalt, { quelle: 'hark', ...(event && { hark_event: event }) });
+    logAudit(nachricht.user_id, 'hark_reply_received', { message_id: nachricht.id });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[yRelay] Hark-Antwort fehlgeschlagen:', err.message);
+    res.status(500).json({ fehler: 'Antwort konnte nicht verarbeitet werden.' });
+  }
+});
+
 router.verarbeiteAgentAntwort = verarbeiteAgentAntwort;
 router.post('/poke-reply/:id/:token', verarbeiteAgentAntwort);
 router.post('/agent-reply/:id/:token', verarbeiteAgentAntwort);
@@ -283,7 +326,7 @@ router.post('/poke-action/:id/:token', (req, res) => {
   if (!action) return res.status(400).json({ fehler: 'Feld "action" fehlt.' });
 
   const msg = db.prepare(`
-    SELECT m.id, m.content, m.poke_profile_id, u.id as user_id, u.email, u.username, u.ntfy_topic, u.email_notifications, u.pushover_user_key
+    SELECT m.id, m.content, m.poke_profile_id, u.id as user_id, u.email, u.username, u.ntfy_topic, u.email_notifications, u.pushover_user_key, u.hark_url
     FROM messages m
     JOIN users u ON m.user_id = u.id
     WHERE m.id = ? AND m.reply_token = ?

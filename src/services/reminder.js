@@ -87,7 +87,7 @@ async function pruefe() {
     // ─── Geplante Nachrichten versenden ──────────────────────────────────────
     const zuSenden = db.prepare(`
           SELECT m.id, m.content, m.type, m.priority, m.reply_token, m.poke_profile_id,
-              u.email, u.username, u.id as user_id, u.ntfy_topic, u.email_notifications, u.pushover_user_key
+              u.email, u.username, u.id as user_id, u.ntfy_topic, u.email_notifications, u.pushover_user_key, u.hark_url
       FROM messages m
       JOIN users u ON m.user_id = u.id
       WHERE m.status = 'geplant'
@@ -123,7 +123,7 @@ async function pruefe() {
         const agentName = db.prepare('SELECT name FROM poke_profiles WHERE id = ?').get(msg.poke_profile_id)?.name || 'KI-Agent';
         // 🔔 Benachrichtigung senden
         const { sendePushUndMail } = require('./notify');
-        const userDaten = db.prepare('SELECT email, username, ntfy_topic, email_notifications, pushover_user_key FROM users WHERE id = ?').get(msg.user_id);
+        const userDaten = db.prepare('SELECT email, username, ntfy_topic, email_notifications, pushover_user_key, hark_url FROM users WHERE id = ?').get(msg.user_id);
         
         if (ergebnis.erfolg) {
           sendePushUndMail(userDaten, {
@@ -150,7 +150,7 @@ async function pruefe() {
 
         // 🔔 Benachrichtigung senden (Catch-Block)
         const { sendePushUndMail } = require('./notify');
-        const userDaten = db.prepare('SELECT email, username, ntfy_topic, email_notifications, pushover_user_key FROM users WHERE id = ?').get(msg.user_id);
+        const userDaten = db.prepare('SELECT email, username, ntfy_topic, email_notifications, pushover_user_key, hark_url FROM users WHERE id = ?').get(msg.user_id);
         sendePushUndMail(userDaten, {
           betreff: 'Fehler bei geplanter Nachricht 🚨',
           inhalt: `Deine geplante Nachricht konnte aufgrund eines internen Fehlers <strong>nicht</strong> gesendet werden.<br><br><strong>Fehler:</strong> ${err.message}`,
@@ -167,7 +167,7 @@ async function pruefe() {
     // - Vor mehr als 5 Minuten erstellt wurden
     const unbeantwortete = db.prepare(`
             SELECT m.id, m.type, m.user_id, m.content, m.reply_token, m.reminder_sent_at, m.user_notified_at,
-              m.created_at, m.poke_profile_id, u.email, u.username, u.ntfy_topic, u.email_notifications, u.pushover_user_key
+              m.created_at, m.poke_profile_id, u.email, u.username, u.ntfy_topic, u.email_notifications, u.pushover_user_key, u.hark_url
       FROM messages m
       JOIN users u ON m.user_id = u.id
       WHERE m.status = 'gesendet'

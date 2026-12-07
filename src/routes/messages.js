@@ -377,6 +377,83 @@ router.post('/klick/:id', async (req, res) => {
   }
 });
 
+/**
+ * Speichert eine Antwort der Person auf die Agenten-Antwort und schickt den Verlauf an den Agenten.
+ * Genutzt vom Dashboard und von Hark (Antwort direkt aus der iPhone-Mitteilung).
+ * nachricht: { id, content, reply_content, user_replies, reply_token, poke_profile_id }; user: { id, username, email }
+ * extra: zusätzliche Felder für den gespeicherten Eintrag (z. B. { quelle: 'hark', hark_event })
+ */
+async function verarbeiteNutzerAntwort(nachricht, user, inhalt, extra = {}) {
+  // Bisherige Poke-Antworten lesen (rückwärtskompatibel)
+  let pokeAntworten = [];
+  try {
+    const parsed = JSON.parse(nachricht.reply_content);
+    pokeAntworten = Array.isArray(parsed) ? parsed : [{ text: nachricht.reply_content, time: null }];
+  } catch {
+    pokeAntworten = [{ text: nachricht.reply_content, time: null }];
+  }
+
+  // Bisherige Nutzer-Antworten lesen
+  let nutzerAntworten = [];
+  try {
+    if (nachricht.user_replies) {
+      nutzerAntworten = JSON.parse(nachricht.user_replies);
+    }
+  } catch {}
+
+  // Neue Nutzer-Antwort anhängen
+  const neueAntwort = { text: inhalt.trim(), time: new Date().toISOString(), ...extra };
+  nutzerAntworten.push(neueAntwort);
+  db.prepare('UPDATE messages SET user_replies = ? WHERE id = ?').run(JSON.stringify(nutzerAntworten), nachricht.id);
+
+  // Vollständigen Verlauf an den Agenten senden
+  const verlaufText = [
+    `URSPRÜNGLICHE NACHRICHT:
+${nachricht.content}`,
+    ...pokeAntworten.map((a, i) => `AGENTEN-ANTWORT ${pokeAntworten.length > 1 ? (i + 1) + ' ' : ''}(${a.time ? new Date(a.time).toLocaleString('de-DE') : 'unbekannt'}):
+${a.text}`),
+    ...nutzerAntworten.slice(0, -1).map((a, i) => `ANTWORT VON ${user.username} (${a.time ? new Date(a.time).toLocaleString('de-DE') : 'unbekannt'}):
+${a.text}`),
+    `NEUE ANTWORT VON ${user.username}:
+${inhalt.trim()}`,
+  ].join('\n\n---\n\n');
+
+  const agent = nachricht.poke_profile_id
+    ? db.prepare('SELECT * FROM poke_profiles WHERE id = ?').get(nachricht.poke_profile_id)
+    : null;
+  const agentName = agent?.name || 'KI-Agent';
+  const appUrl = require('../db').getSetting('app_url') || 'http://localhost:3000';
+  const route = /poke/i.test(agentName) ? 'poke-reply' : 'agent-reply';
+  const antwortLink = agent?.interface_mode === 'website'
+    ? `${appUrl}/agent/${nachricht.id}/${nachricht.reply_token}`
+    : `${appUrl}/api/webhooks/${route}/${nachricht.id}/${nachricht.reply_token}`;
+
+  const letzteAgentenAntwort = pokeAntworten[pokeAntworten.length - 1]?.text || '';
+  const foNachricht = `${user.username} hat auf deine Antwort geantwortet.
+
+Ursprüngliche Nachricht:
+${nachricht.content}
+
+Deine letzte Antwort:
+${letzteAgentenAntwort}
+
+Neue Antwort von ${user.username}:
+${inhalt.trim()}`;
+
+  const agentNachricht = `[yRelay] ${user.username} hat auf deine Antwort geantwortet:
+
+${verlaufText}
+
+---
+Du kannst weiterhin antworten (auch mehrfach). ${agent?.interface_mode === 'website' ? `Öffne ${antwortLink}` : `Sende POST-JSON {"message":"Deine Antwort"} an ${antwortLink}`}`;
+
+  const { sendeSystemHinweis } = require('../services/poke');
+  const zustellung = await sendeSystemHinweis(user, agent?.transport === 'fo_mcp' ? foNachricht : agentNachricht, nachricht.id, nachricht.reply_token, agent);
+  if (!zustellung.erfolg) console.error('[yRelay] Fehler beim Senden der Nutzer-Antwort an den Agenten:', zustellung.fehler);
+
+  return { erfolg: true };
+}
+
 // POST /api/nachrichten/:id/antworten - Nutzer antwortet auf Pokes Antwort
 router.post('/:id/antworten', async (req, res) => {
   const { id } = req.params;
@@ -402,74 +479,10 @@ router.post('/:id/antworten', async (req, res) => {
     return res.status(400).json({ fehler: 'Poke hat noch nicht geantwortet. Du kannst erst antworten wenn Poke geantwortet hat.' });
   }
 
-  // Bisherige Poke-Antworten lesen (rückwärtskompatibel)
-  let pokeAntworten = [];
-  try {
-    const parsed = JSON.parse(nachricht.reply_content);
-    pokeAntworten = Array.isArray(parsed) ? parsed : [{ text: nachricht.reply_content, time: null }];
-  } catch {
-    pokeAntworten = [{ text: nachricht.reply_content, time: null }];
-  }
-
-  // Bisherige Nutzer-Antworten lesen
-  let nutzerAntworten = [];
-  try {
-    if (nachricht.user_replies) {
-      nutzerAntworten = JSON.parse(nachricht.user_replies);
-    }
-  } catch {}
-
-  // Neue Nutzer-Antwort anhängen
-  const neueAntwort = { text: inhalt.trim(), time: new Date().toISOString() };
-  nutzerAntworten.push(neueAntwort);
-  db.prepare('UPDATE messages SET user_replies = ? WHERE id = ?').run(JSON.stringify(nutzerAntworten), id);
-
-  // Vollständigen Verlauf an den Agenten senden
-  const verlaufText = [
-    `URSPRÜNGLICHE NACHRICHT:
-${nachricht.content}`,
-    ...pokeAntworten.map((a, i) => `AGENTEN-ANTWORT ${pokeAntworten.length > 1 ? (i + 1) + ' ' : ''}(${a.time ? new Date(a.time).toLocaleString('de-DE') : 'unbekannt'}):
-${a.text}`),
-    ...nutzerAntworten.slice(0, -1).map((a, i) => `ANTWORT VON ${req.user.username} (${a.time ? new Date(a.time).toLocaleString('de-DE') : 'unbekannt'}):
-${a.text}`),
-    `NEUE ANTWORT VON ${req.user.username}:
-${inhalt.trim()}`,
-  ].join('\n\n---\n\n');
-
-  const agent = nachricht.poke_profile_id
-    ? db.prepare('SELECT * FROM poke_profiles WHERE id = ?').get(nachricht.poke_profile_id)
-    : null;
-  const agentName = agent?.name || 'KI-Agent';
-  const appUrl = require('../db').getSetting('app_url') || 'http://localhost:3000';
-  const route = /poke/i.test(agentName) ? 'poke-reply' : 'agent-reply';
-  const antwortLink = agent?.interface_mode === 'website'
-    ? `${appUrl}/agent/${nachricht.id}/${nachricht.reply_token}`
-    : `${appUrl}/api/webhooks/${route}/${nachricht.id}/${nachricht.reply_token}`;
-
-  const letzteAgentenAntwort = pokeAntworten[pokeAntworten.length - 1]?.text || '';
-  const foNachricht = `${req.user.username} hat auf deine Antwort geantwortet.
-
-Ursprüngliche Nachricht:
-${nachricht.content}
-
-Deine letzte Antwort:
-${letzteAgentenAntwort}
-
-Neue Antwort von ${req.user.username}:
-${inhalt.trim()}`;
-
-  const agentNachricht = `[yRelay] ${req.user.username} hat auf deine Antwort geantwortet:
-
-${verlaufText}
-
----
-Du kannst weiterhin antworten (auch mehrfach). ${agent?.interface_mode === 'website' ? `Öffne ${antwortLink}` : `Sende POST-JSON {"message":"Deine Antwort"} an ${antwortLink}`}`;
-
-  const { sendeSystemHinweis } = require('../services/poke');
-  const zustellung = await sendeSystemHinweis(req.user, agent?.transport === 'fo_mcp' ? foNachricht : agentNachricht, nachricht.id, nachricht.reply_token, agent);
-  if (!zustellung.erfolg) console.error('[yRelay] Fehler beim Senden der Nutzer-Antwort an den Agenten:', zustellung.fehler);
-
+  const ergebnis = await verarbeiteNutzerAntwort(nachricht, req.user, inhalt);
+  if (!ergebnis.erfolg) return res.status(500).json({ fehler: 'Antwort konnte nicht gespeichert werden.' });
   res.json({ nachricht: 'Antwort erfolgreich gesendet.' });
 });
 
+router.verarbeiteNutzerAntwort = verarbeiteNutzerAntwort;
 module.exports = router;
