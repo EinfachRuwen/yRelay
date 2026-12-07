@@ -63,7 +63,9 @@ async function sendePushUndMail(user, config) {
   if (user.hark_url) {
     const titel = `${ntfyPriority >= 5 ? '🚨 ' : ''}${betreff}`;
     promises.push(
-      sendeHark(user.hark_url, { titel, text: inhalt.replace(/<[^>]+>/g, ''), url: urlToUse, antwort: config.harkAntwort }).catch(err => {
+      // Absenderbild: Logo der eigenen Instanz (nur mit öffentlicher https-Adresse, Hark lädt es von dort)
+      const bild = /^https:\/\//.test(appUrl) ? `${appUrl.replace(/\/+$/, '')}/img/logo.png` : undefined;
+      sendeHark(user.hark_url, { titel, text: inhalt.replace(/<[^>]+>/g, ''), url: urlToUse, bild, antwort: config.harkAntwort }).catch(err => {
         console.error(`[yRelay] Fehler beim Senden von Hark an ${user.username}:`, err.message);
       })
     );

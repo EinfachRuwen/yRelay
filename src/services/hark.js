@@ -29,7 +29,7 @@ function pruefeCallbackToken(nachrichtId, replyToken, kandidat) {
  * Baut den JSON-Body für Hark.
  * antwort: { callbackUrl, callbackToken, correlationId } → Antwortfeld (Text) in der Mitteilung
  */
-function baueHarkBody({ titel, text, url, antwort }) {
+function baueHarkBody({ titel, text, url, bild, antwort }) {
   const body = {
     title: String(titel || 'yRelay').slice(0, 80),
     body: String(text || ' ').slice(0, 8000),
@@ -37,6 +37,7 @@ function baueHarkBody({ titel, text, url, antwort }) {
   };
   if (body.body.length > 500) body.summary = body.body.slice(0, 497) + '…';
   if (typeof url === 'string' && /^https:\/\//.test(url)) body.url = url.slice(0, 2048);
+  if (typeof bild === 'string' && /^https:\/\//.test(bild)) body.imageUrl = bild.slice(0, 2048);
   if (antwort && /^https:\/\//.test(antwort.callbackUrl || '')) {
     body.response = {
       type: 'text',

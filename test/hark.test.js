@@ -19,9 +19,10 @@ test('Hark-URL: nur https://hark.fyi/hooks/whk_…', () => {
 });
 
 test('Hark-Body: Projekt, Link und Antwortfeld', () => {
-  const body = hark.baueHarkBody({ titel: 'Agent hat geantwortet', text: 'Hallo', url: 'https://relay.example.org/#dashboard', antwort: { callbackUrl: 'https://relay.example.org/api/webhooks/hark-antwort/1', callbackToken: 'geheim', correlationId: 'nachricht-1' } });
+  const body = hark.baueHarkBody({ titel: 'Agent hat geantwortet', text: 'Hallo', url: 'https://relay.example.org/#dashboard', bild: 'https://relay.example.org/img/logo.png', antwort: { callbackUrl: 'https://relay.example.org/api/webhooks/hark-antwort/1', callbackToken: 'geheim', correlationId: 'nachricht-1' } });
   assert.equal(body.project, 'yRelay');
   assert.equal(body.url, 'https://relay.example.org/#dashboard');
+  assert.equal(body.imageUrl, 'https://relay.example.org/img/logo.png');
   assert.deepEqual(body.response, { type: 'text', expiresInSeconds: 86400, correlationId: 'nachricht-1', callback: { url: 'https://relay.example.org/api/webhooks/hark-antwort/1', token: 'geheim' } });
   assert.equal(hark.baueHarkBody({ titel: 'x', text: 'y', antwort: { callbackUrl: 'http://localhost/x' } }).response, undefined);
 });
