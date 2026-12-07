@@ -49,20 +49,42 @@ function baueHarkBody({ titel, text, url, bild, antwort }) {
   return body;
 }
 
-/** Sendet an Hark. Wirft bei Fehlern (Aufrufer fängt). */
-async function sendeHark(rawUrl, inhalt, { timeoutMs = 8000 } = {}) {
-  const url = bereinigeHarkUrl(rawUrl);
-  if (!url) throw new Error('Ungültige Hark-Webhook-URL');
+function fehlertext(res, daten) {
+  if (res.status === 404) return 'Hark kennt diese Webhook-URL nicht (gelöscht oder neu erzeugt?)';
+  if (res.status === 429) return 'Hark: zu viele Anfragen, bitte in einer Minute erneut versuchen';
+  const details = Array.isArray(daten.issues)
+    ? daten.issues.map(i => (typeof i === 'string' ? i : [Array.isArray(i?.path) ? i.path.join('.') : i?.path, i?.message].filter(Boolean).join(': '))).filter(Boolean).join('; ')
+    : '';
+  return `Hark antwortete mit Status ${res.status}${daten.error ? `: ${daten.error}` : ''}${details ? ` (${details})` : ''}`;
+}
+
+async function posten(url, body, timeoutMs) {
   const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(baueHarkBody(inhalt)),
+    body: JSON.stringify(body),
     signal: AbortSignal.timeout(timeoutMs),
   });
   const daten = await res.json().catch(() => ({}));
-  if (res.status === 404) throw new Error('Hark kennt diese Webhook-URL nicht (gelöscht oder neu erzeugt?)');
-  if (!res.ok || daten.ok === false) throw new Error(daten.error || `Hark antwortete mit Status ${res.status}`);
-  if (daten.delivered === 0) throw new Error(daten.message || 'Kein iPhone mit Hark gekoppelt');
+  return { res, daten };
+}
+
+/**
+ * Sendet an Hark. Wirft bei Fehlern (Aufrufer fängt). Lehnt Hark die Anfrage ab (400), wird sie einmal ohne
+ * Extras (Bild, Antwortfeld, Zusammenfassung) wiederholt, damit die Nachricht trotzdem ankommt.
+ */
+async function sendeHark(rawUrl, inhalt, { timeoutMs = 8000 } = {}) {
+  const url = bereinigeHarkUrl(rawUrl);
+  if (!url) throw new Error('Ungültige Hark-Webhook-URL');
+  const body = baueHarkBody(inhalt);
+  let { res, daten } = await posten(url, body, timeoutMs);
+  if (res.status === 400 && (body.imageUrl || body.response || body.summary)) {
+    console.warn(`[yRelay] Hark lehnte die Nachricht ab (${fehlertext(res, daten)}), sende sie ohne Extras erneut`);
+    const schlicht = { title: body.title, body: body.body, project: body.project, ...(body.url && { url: body.url }) };
+    ({ res, daten } = await posten(url, schlicht, timeoutMs));
+  }
+  if (!res.ok || daten.ok === false) throw new Error(fehlertext(res, daten));
+  if (daten.delivered === 0) throw new Error(daten.message || 'Hark hat die Nachricht angenommen, aber kein iPhone ist mit diesem Dienst gekoppelt');
   return daten;
 }
 

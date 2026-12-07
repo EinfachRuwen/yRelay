@@ -3,7 +3,7 @@ const express = require('express');
 const bcrypt = require('bcryptjs');
 const { db, logAudit } = require('../db');
 const { isValidNtfyTopic, NTFY_TOPIC_MAX_LENGTH } = require('../services/ntfy');
-const { bereinigeHarkUrl } = require('../services/hark');
+const { bereinigeHarkUrl, sendeHark } = require('../services/hark');
 const { createToken } = require('../middleware/auth');
 const { requireAuth } = require('../middleware/auth');
 
@@ -130,6 +130,35 @@ router.get('/ich', requireAuth, (req, res) => {
     schul_poke_profile_id: req.user.schul_poke_profile_id,
     schul_dashboard_global_enabled: require('../db').getSetting('schul_dashboard_enabled') === 'true'
   });
+});
+
+// POST /api/auth/hark-test - Testnachricht an die gespeicherte Hark-Webhook-URL (mit genauer Fehlermeldung)
+const harkTests = new Map();
+router.post('/hark-test', requireAuth, async (req, res) => {
+  const url = db.prepare('SELECT hark_url FROM users WHERE id = ?').get(req.user.id)?.hark_url;
+  if (!url) return res.status(400).json({ fehler: 'Erst Hark einschalten, die Webhook-URL eintragen und speichern.' });
+  const jetzt = Date.now();
+  const bisher = (harkTests.get(req.user.id) || []).filter(t => jetzt - t < 60 * 60 * 1000);
+  if (bisher.length >= 10) return res.status(429).json({ fehler: 'Genug getestet – bitte später noch einmal.' });
+  harkTests.set(req.user.id, [...bisher, jetzt]);
+  const appUrl = (require('../db').getSetting('app_url') || '').replace(/\/+$/, '');
+  const httpsApp = /^https:\/\//.test(appUrl);
+  try {
+    const daten = await sendeHark(url, {
+      titel: 'yRelay: Test',
+      text: 'Wenn du das siehst, kommen deine yRelay-Benachrichtigungen über Hark an.',
+      url: httpsApp ? `${appUrl}/#dashboard` : undefined,
+      bild: httpsApp ? `${appUrl}/img/logo.png` : undefined,
+    });
+    logAudit(req.user.id, 'hark_test', { ok: true });
+    res.json({
+      nachricht: `Testnachricht an Hark geschickt (an ${daten.delivered} iPhone${daten.delivered === 1 ? '' : 's'}).`,
+      hinweis: httpsApp ? null : 'Die App-URL in den Admin-Einstellungen ist keine öffentliche https-Adresse: ohne sie gibt es kein Logo, keinen Link und kein Antwortfeld in Hark.',
+    });
+  } catch (err) {
+    logAudit(req.user.id, 'hark_test', { ok: false });
+    res.status(502).json({ fehler: err.message || 'Hark ist gerade nicht erreichbar.' });
+  }
 });
 
 // PATCH /api/auth/onboarding - Onboarding abschließen

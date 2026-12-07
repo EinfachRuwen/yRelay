@@ -196,7 +196,10 @@ const DashboardView = {
           </div>
           <div class="formular-gruppe">
             <label class="checkbox-label"><input type="checkbox" id="profil-hark-enabled" ${nutzer.hark_configured ? 'checked' : ''}> Hark (iPhone)</label>
-            <input class="formular-eingabe" type="password" id="profil-hark-url" autocomplete="new-password" aria-label="Hark-Webhook-URL" placeholder="${nutzer.hark_configured ? 'Gespeicherte URL bleibt unverändert' : 'https://hark.fyi/hooks/whk_…'}" style="margin:8px 0 0 28px; width:calc(100% - 28px);">
+            <div style="display:flex; gap:8px; margin:8px 0 0 28px;">
+              <input class="formular-eingabe" type="password" id="profil-hark-url" autocomplete="new-password" aria-label="Hark-Webhook-URL" placeholder="${nutzer.hark_configured ? 'Gespeicherte URL bleibt unverändert' : 'https://hark.fyi/hooks/whk_…'}" style="flex:1;">
+              ${nutzer.hark_configured ? `<button type="button" class="btn btn-sekundaer" id="hark-testen" title="Testnachricht an Hark schicken">Testen</button>` : ''}
+            </div>
             <div class="formular-hilfe" style="margin-left:28px">In der <a href="https://hark.fyi" target="_blank" rel="noopener">Hark-App</a> einen Dienst anlegen und die Webhook-URL einfügen. Antworten deines Agenten kannst du dann direkt in der Mitteilung beantworten.</div>
           </div>
           <div class="modal-fuss">
@@ -215,6 +218,24 @@ const DashboardView = {
       const name = nutzer.benutzername.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 10) || 'nutzer';
       document.getElementById('profil-ntfy').value = `yrelay-${name}-${generateSafeString().slice(0, 14)}`;
       document.getElementById('profil-ntfy-enabled').checked = true;
+    });
+
+    document.getElementById('hark-testen')?.addEventListener('click', async () => {
+      const btn = document.getElementById('hark-testen');
+      UI.btnLaden(btn, true);
+      try {
+        const antwort = await fetch('/api/auth/hark-test', {
+          method: 'POST',
+          headers: { 'Authorization': 'Bearer ' + localStorage.getItem('yrelay_token') },
+        });
+        const daten = await antwort.json().catch(() => ({}));
+        if (!antwort.ok) throw new Error(daten.fehler || `Serverfehler ${antwort.status}`);
+        UI.erfolg(daten.nachricht + (daten.hinweis ? ' ' + daten.hinweis : ''));
+      } catch (err) {
+        UI.fehler(err.message);
+      } finally {
+        UI.btnLaden(btn, false);
+      }
     });
 
     document.getElementById('profil-formular')?.addEventListener('submit', async (e) => {
