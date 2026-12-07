@@ -82,3 +82,33 @@ test('sendeHark wiederholt nach 400 ohne Extras und meldet Hark-Fehler verständ
   antworten = [new Response(JSON.stringify({ ok: true, delivered: 0, message: 'No paired devices' }), { status: 200 })];
   await assert.rejects(hark.sendeHark('https://hark.fyi/hooks/whk_abcDEF123456', { titel: 'T', text: 'x' }), /No paired devices/);
 });
+
+test('Agenten-Antwort (z. B. von FO) geht mit Logo und Antwortfeld an Hark', async (t) => {
+  const { setSetting } = require('../src/db');
+  setSetting('app_url', 'https://relay.example.org');
+  const user = db.prepare('INSERT INTO users (username, hark_url, email_notifications) VALUES (?, ?, 0)').run('hark-fo-test', 'https://hark.fyi/hooks/whk_foTEST123456');
+  const profil = db.prepare(`INSERT INTO poke_profiles (name, webhook_url, api_key, ist_standard) VALUES (?, ?, ?, 0)`).run('FO', 'https://fo.example.org/mcp', 'key');
+  const replyToken = 'c'.repeat(40);
+  const msg = db.prepare(`INSERT INTO messages (user_id, type, content, poke_payload, reply_token, poke_profile_id) VALUES (?, 'free', ?, '{}', ?, ?)`)
+    .run(user.lastInsertRowid, 'Frage an FO', replyToken, profil.lastInsertRowid);
+
+  const echtesFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = echtesFetch; });
+  const gesendet = [];
+  globalThis.fetch = async (url, init) => { gesendet.push({ url: String(url), body: JSON.parse(init.body) }); return new Response(JSON.stringify({ ok: true, eventId: 'evt_2', delivered: 1 }), { status: 200 }); };
+
+  webhooksRouter.verarbeiteAgentAntwort(
+    { params: { id: String(msg.lastInsertRowid), token: replyToken }, body: { message: 'Erledigt, ist weitergegeben.' } },
+    { status() { return this; }, json() { return this; } }
+  );
+  for (let i = 0; i < 50 && !gesendet.length; i++) await new Promise(r => setTimeout(r, 10));
+
+  assert.equal(gesendet.length, 1, 'Hark wurde aufgerufen');
+  const { url, body } = gesendet[0];
+  assert.equal(url, 'https://hark.fyi/hooks/whk_foTEST123456');
+  assert.equal(body.title, 'FO hat geantwortet');
+  assert.equal(body.body, 'Erledigt, ist weitergegeben.');
+  assert.equal(body.imageUrl, 'https://relay.example.org/img/logo.png');
+  assert.equal(body.response.type, 'text');
+  assert.equal(body.response.callback.url, `https://relay.example.org/api/webhooks/hark-antwort/${msg.lastInsertRowid}`);
+});
