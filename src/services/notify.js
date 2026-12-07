@@ -1,13 +1,15 @@
-// Universeller Verteiler für E-Mail-, ntfy- und Pushover-Benachrichtigungen
+// Universeller Verteiler für E-Mail-, ntfy-, Pushover- und Hark-Benachrichtigungen
 const { sendNtfyNotification } = require('./ntfy');
 const { sendeSystemBenachrichtigung } = require('./email');
 const { getSetting } = require('../db');
+const { sendeHark } = require('./hark');
 
 /**
  * Sendet Benachrichtigungen über alle für den Nutzer konfigurierten Kanäle.
  * 
- * @param {Object} user - { email, username, ntfy_topic, pushover_user_key }
- * @param {Object} config - { betreff, inhalt, icon, farbe, ctaUrl, ctaText, ntfyTags, ntfyPriority }
+ * @param {Object} user - { email, username, ntfy_topic, pushover_user_key, hark_url }
+ * @param {Object} config - { betreff, inhalt, icon, farbe, ctaUrl, ctaText, ntfyTags, ntfyPriority, harkAntwort }
+ *   harkAntwort: { callbackUrl, callbackToken, correlationId } → Antwortfeld direkt in der Hark-Mitteilung
  */
 async function sendePushUndMail(user, config) {
   const { 
@@ -54,6 +56,15 @@ async function sendePushUndMail(user, config) {
         }
       }).catch(err => {
         console.error(`[yRelay] Fehler beim Senden von Pushover an ${user.username}:`, err);
+      })
+    );
+  }
+
+  if (user.hark_url) {
+    const titel = `${ntfyPriority >= 5 ? '🚨 ' : ''}${betreff}`;
+    promises.push(
+      sendeHark(user.hark_url, { titel, text: inhalt.replace(/<[^>]+>/g, ''), url: urlToUse, antwort: config.harkAntwort }).catch(err => {
+        console.error(`[yRelay] Fehler beim Senden von Hark an ${user.username}:`, err.message);
       })
     );
   }

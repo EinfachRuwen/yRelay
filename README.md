@@ -24,7 +24,7 @@
 - 👥 **Nutzer-Verwaltung** - Admin kann Nutzer erstellen oder per E-Mail einladen
 - 💬 **Freie Nachrichten** - Beliebige Textnachrichten an zugewiesene KI-Agenten senden
 - 🤖 **Agentenprofile** - Zustellung per Webhook oder SMTP-E-Mail, Antworten per API oder geschützter Webseite
-- 🔔 **Benachrichtigungskanäle** - Nutzer kombinieren E-Mail, ntfy und Pushover individuell
+- 🔔 **Benachrichtigungskanäle** - Nutzer kombinieren E-Mail, ntfy, Pushover und Hark (iPhone) individuell; über Hark lassen sich Agenten-Antworten direkt aus der Mitteilung beantworten
 - 🚨 **Notfallbenachrichtigung** - Vorgefertigte Vorlage mit Prioritätsauswahl (Hohe Priorität / Notfall)
 - 📋 **Nachrichten-Übersicht** - Admin sieht alle gesendeten Nachrichten
 - ⚙️ **Einstellungen** - Webhook, SMTP und Pushover im Admin-Panel konfigurierbar
@@ -97,6 +97,8 @@ Cosmos Cloud routet den Traffic automatisch über sein internes Proxy-System.
 
 ---
 
+Hark (iPhone): Nutzer legen in der Hark-App einen Dienst an und tragen dessen Webhook-URL (`https://hark.fyi/hooks/whk_…`) im Profil ein. Ist `app_url` eine öffentliche https-Adresse, enthält die Mitteilung zu einer Agenten-Antwort (ohne Buttons) ein Antwortfeld; die Antwort geht wie aus dem Dashboard an den Agenten.
+
 Im Admin-Panel unter **KI-Agenten** lassen sich Agenten per Webhook oder E-Mail anlegen. Bei Webhooks bleibt die Poke-API mit `Authorization: Bearer …` und dem JSON-Feld `message` kompatibel. Für E-Mail-Agenten muss SMTP eingerichtet sein. Nutzer tragen ihren persönlichen Pushover User-Key im Profil ein und wählen dort ihre Benachrichtigungskanäle.
 
 ### FO über MCP
@@ -122,6 +124,7 @@ Der **Server** spricht – nur wenn das jeweilige Feature eingerichtet ist – m
 | **E-Mail-Agent / SMTP-Anbieter** | SMTP eingerichtet | Einladungen, Passwort-Reset, Benachrichtigungen, manuelle Mails, Nachrichten an E-Mail-Agenten (Empfängeradresse, Inhalt) |
 | **Deepgram** (`api.deepgram.com`) | Deepgram-API-Key gesetzt und Spracheingabe genutzt | Sprachaufnahme zur Transkription |
 | **Pushover** (`api.pushover.net`) | App-Token gesetzt und Nutzer hat Pushover gewählt | Benachrichtigungstext, Pushover-User-Key |
+| **Hark** (`hark.fyi`) | Nutzer hat eine Hark-Webhook-URL hinterlegt | Titel, Benachrichtigungstext, Link zur Instanz; bei Agenten-Antworten zusätzlich eine Rückruf-Adresse der Instanz mit abgeleitetem Geheimnis. Antwortet die Person in der Mitteilung, schickt Hark den Antworttext an `/api/webhooks/hark-antwort/:id` (Zustellung ans iPhone über Expo und Apple Push) |
 | **ntfy** (`ntfy.sh`, öffentlicher Server) | Nutzer hat ein ntfy-Topic hinterlegt | Benachrichtigungstext an das Topic (wer das Topic kennt, kann mitlesen) |
 | **OpenStreetMap Nominatim** (`nominatim.openstreetmap.org`) | Schul-Dashboard mit Wetter-Ort | Ortsname |
 | **Bright Sky / DWD** (`api.brightsky.dev`) | Schul-Dashboard mit Wetter | Koordinaten des Orts |
@@ -129,7 +132,7 @@ Der **Server** spricht – nur wenn das jeweilige Feature eingerichtet ist – m
 | **Pingvin Share** (eigene URL) | Pingvin-Integration eingerichtet | Hochgeladene Dateien aus dem Schul-Chat |
 | **Hosting / Reverse Proxy / CDN** (z. B. Cloudflare, Cosmos Cloud) | je nach deinem Setup | IP-Adressen, Anfragedaten, ggf. TLS-Terminierung |
 
-**Gespeichert** werden lokal in SQLite (`data/`): Nutzerkonten (Benutzername, E-Mail, Passwort-Hash, Einstellungen wie ntfy-Topic/Pushover-Key), Nachrichten und Antworten, Spiel- und Schul-Dashboard-Daten, ein Audit-Protokoll von Admin-Aktionen sowie tägliche Backups unter `data/backups/`. Im Browser liegen Anmelde-Token und Design-Wahl im `localStorage`. Server-Logs (Konsole) können bei Fehlern IP-Adressen enthalten.
+**Gespeichert** werden lokal in SQLite (`data/`): Nutzerkonten (Benutzername, E-Mail, Passwort-Hash, Einstellungen wie ntfy-Topic/Pushover-Key/Hark-Webhook-URL), Nachrichten und Antworten, Spiel- und Schul-Dashboard-Daten, ein Audit-Protokoll von Admin-Aktionen sowie tägliche Backups unter `data/backups/`. Im Browser liegen Anmelde-Token und Design-Wahl im `localStorage`. Server-Logs (Konsole) können bei Fehlern IP-Adressen enthalten.
 
 ## Poke Payload-Format
 

@@ -277,6 +277,7 @@ ensureColumn('messages', 'status_label_notiz', 'status_label_notiz TEXT');
 ensureColumn('users', 'ntfy_topic', 'ntfy_topic TEXT');
 ensureColumn('users', 'email_notifications', 'email_notifications INTEGER NOT NULL DEFAULT 1');
 ensureColumn('users', 'pushover_user_key', 'pushover_user_key TEXT');
+ensureColumn('users', 'hark_url', 'hark_url TEXT');
 
 // Feature: Audit Logs
 db.exec(`
@@ -398,7 +399,7 @@ if (emailInfo?.notnull === 1) {
   const knownUserColumns = new Set([
     'id', 'username', 'email', 'display_name', 'password_hash', 'role', 'is_active',
     'invite_token', 'invite_expires_at', 'reset_token', 'reset_expires_at', 'created_at',
-    'last_login', 'has_seen_onboarding', 'ntfy_topic', 'email_notifications', 'pushover_user_key',
+    'last_login', 'has_seen_onboarding', 'ntfy_topic', 'email_notifications', 'pushover_user_key', 'hark_url',
     'has_schul_access', 'schul_poke_profile_id', 'schul_wetter_ort', 'schul_haltestelle_name',
     'schul_haltestelle_id', 'schul_haltestellen', 'schul_nahe_haltestellen',
   ]);
@@ -450,6 +451,7 @@ if (emailInfo?.notnull === 1) {
           ntfy_topic TEXT,
           email_notifications INTEGER NOT NULL DEFAULT 1,
           pushover_user_key TEXT,
+          hark_url TEXT,
           has_schul_access BOOLEAN DEFAULT 0,
           schul_poke_profile_id INTEGER REFERENCES poke_profiles(id) ON DELETE SET NULL,
           schul_wetter_ort TEXT,
@@ -462,7 +464,7 @@ if (emailInfo?.notnull === 1) {
           id, username, email, display_name, password_hash, role, is_active,
           invite_token, invite_expires_at, reset_token, reset_expires_at,
           created_at, last_login, has_seen_onboarding, ntfy_topic,
-          email_notifications, pushover_user_key, has_schul_access,
+          email_notifications, pushover_user_key, hark_url, has_schul_access,
           schul_poke_profile_id, schul_wetter_ort, schul_haltestelle_name,
           schul_haltestelle_id, schul_haltestellen, schul_nahe_haltestellen
         )
@@ -470,7 +472,7 @@ if (emailInfo?.notnull === 1) {
           id, username, email, display_name, password_hash, role, is_active,
           invite_token, invite_expires_at, reset_token, reset_expires_at,
           created_at, last_login, has_seen_onboarding, ntfy_topic,
-          email_notifications, pushover_user_key, has_schul_access,
+          email_notifications, pushover_user_key, hark_url, has_schul_access,
           schul_poke_profile_id, schul_wetter_ort, schul_haltestelle_name,
           schul_haltestelle_id, schul_haltestellen, schul_nahe_haltestellen
         FROM users;

@@ -1,0 +1,62 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+
+const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'yrelay-hark-'));
+process.env.DB_PATH = path.join(tempDir, 'yrelay.db');
+const express = require('express');
+const { db } = require('../src/db');
+const hark = require('../src/services/hark');
+const webhooksRouter = require('../src/routes/webhooks');
+
+test('Hark-URL: nur https://hark.fyi/hooks/whk_…', () => {
+  assert.equal(hark.bereinigeHarkUrl(' https://hark.fyi/hooks/whk_abcDEF123456/ '), 'https://hark.fyi/hooks/whk_abcDEF123456');
+  assert.equal(hark.bereinigeHarkUrl('https://example.org/hooks/whk_abcDEF123456'), null);
+  assert.equal(hark.bereinigeHarkUrl('http://hark.fyi/hooks/whk_abcDEF123456'), null);
+  assert.equal(hark.bereinigeHarkUrl(undefined), null);
+});
+
+test('Hark-Body: Projekt, Link und Antwortfeld', () => {
+  const body = hark.baueHarkBody({ titel: 'Agent hat geantwortet', text: 'Hallo', url: 'https://relay.example.org/#dashboard', antwort: { callbackUrl: 'https://relay.example.org/api/webhooks/hark-antwort/1', callbackToken: 'geheim', correlationId: 'nachricht-1' } });
+  assert.equal(body.project, 'yRelay');
+  assert.equal(body.url, 'https://relay.example.org/#dashboard');
+  assert.deepEqual(body.response, { type: 'text', expiresInSeconds: 86400, correlationId: 'nachricht-1', callback: { url: 'https://relay.example.org/api/webhooks/hark-antwort/1', token: 'geheim' } });
+  assert.equal(hark.baueHarkBody({ titel: 'x', text: 'y', antwort: { callbackUrl: 'http://localhost/x' } }).response, undefined);
+});
+
+test('Antwort aus Hark landet beim Agenten, doppelte Zustellung zählt einmal', async (t) => {
+  const user = db.prepare('INSERT INTO users (username, email) VALUES (?, ?)').run('hark-test', 'alex@example.org');
+  const profil = db.prepare(`INSERT INTO poke_profiles (name, webhook_url, api_key, ist_standard) VALUES (?, ?, ?, 0)`).run('Agent', 'https://agent.example.org/hook', 'key');
+  const replyToken = 'b'.repeat(40);
+  const msg = db.prepare(`INSERT INTO messages (user_id, type, content, poke_payload, reply_token, reply_content, poke_profile_id) VALUES (?, 'free', ?, '{}', ?, ?, ?)`)
+    .run(user.lastInsertRowid, 'Frage', replyToken, JSON.stringify([{ text: 'Antwort vom Agenten', time: new Date().toISOString() }]), profil.lastInsertRowid);
+  const id = msg.lastInsertRowid;
+
+  const echtesFetch = globalThis.fetch;
+  const ansAgent = [];
+  globalThis.fetch = async (url, init) => { ansAgent.push({ url: String(url), body: String(init?.body || '') }); return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }); };
+  t.after(() => { globalThis.fetch = echtesFetch; });
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api/webhooks', webhooksRouter);
+  const server = app.listen(0);
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}/api/webhooks/hark-antwort/${id}`;
+  const senden = (token, body) => echtesFetch(base, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: JSON.stringify(body) });
+  const antwort = { type: 'notification.response', eventId: 'evt_123', kind: 'reply', status: 'replied', action: 'reply', text: 'Danke, passt!' };
+
+  assert.equal((await senden('falsch', antwort)).status, 404);
+  const ok = await senden(hark.callbackToken(id, replyToken), antwort);
+  assert.equal(ok.status, 200);
+  const doppelt = await (await senden(hark.callbackToken(id, replyToken), antwort)).json();
+  assert.equal(doppelt.doppelt, true);
+
+  const gespeichert = JSON.parse(db.prepare('SELECT user_replies FROM messages WHERE id = ?').get(id).user_replies);
+  assert.equal(gespeichert.length, 1);
+  assert.equal(gespeichert[0].text, 'Danke, passt!');
+  assert.equal(gespeichert[0].quelle, 'hark');
+  assert.ok(ansAgent.some(a => a.url === 'https://agent.example.org/hook' && a.body.includes('Danke, passt!')), 'Agent bekommt die Antwort');
+});

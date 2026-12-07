@@ -194,6 +194,11 @@ const DashboardView = {
             <label class="checkbox-label"><input type="checkbox" id="profil-pushover-enabled" ${nutzer.pushover_configured ? 'checked' : ''}> Pushover</label>
             <input class="formular-eingabe" type="password" id="profil-pushover-key" autocomplete="new-password" aria-label="Pushover User-Key" placeholder="${nutzer.pushover_configured ? 'Gespeicherter Key bleibt unverändert' : 'Pushover User-Key'}" style="margin:8px 0 0 28px; width:calc(100% - 28px);">
           </div>
+          <div class="formular-gruppe">
+            <label class="checkbox-label"><input type="checkbox" id="profil-hark-enabled" ${nutzer.hark_configured ? 'checked' : ''}> Hark (iPhone)</label>
+            <input class="formular-eingabe" type="password" id="profil-hark-url" autocomplete="new-password" aria-label="Hark-Webhook-URL" placeholder="${nutzer.hark_configured ? 'Gespeicherte URL bleibt unverändert' : 'https://hark.fyi/hooks/whk_…'}" style="margin:8px 0 0 28px; width:calc(100% - 28px);">
+            <div class="formular-hilfe" style="margin-left:28px">In der <a href="https://hark.fyi" target="_blank" rel="noopener">Hark-App</a> einen Dienst anlegen und die Webhook-URL einfügen. Antworten deines Agenten kannst du dann direkt in der Mitteilung beantworten.</div>
+          </div>
           <div class="modal-fuss">
             <button type="button" class="btn btn-ghost" onclick="UI.modalSchliessen()">Abbrechen</button>
             <button type="submit" class="btn btn-primaer" id="profil-speichern">Speichern</button>
@@ -225,7 +230,9 @@ const DashboardView = {
             ntfy_topic: document.getElementById('profil-ntfy-enabled').checked ? document.getElementById('profil-ntfy').value.trim() : '',
             email_notifications: document.getElementById('profil-email-notifications').checked,
             pushover_enabled: document.getElementById('profil-pushover-enabled').checked,
-            pushover_user_key: document.getElementById('profil-pushover-key').value.trim()
+            pushover_user_key: document.getElementById('profil-pushover-key').value.trim(),
+            hark_enabled: document.getElementById('profil-hark-enabled').checked,
+            hark_url: document.getElementById('profil-hark-url').value.trim()
           })
         });
         const daten = await antwort.json();

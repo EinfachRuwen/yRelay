@@ -3,6 +3,7 @@ const express = require('express');
 const bcrypt = require('bcryptjs');
 const { db, logAudit } = require('../db');
 const { isValidNtfyTopic, NTFY_TOPIC_MAX_LENGTH } = require('../services/ntfy');
+const { bereinigeHarkUrl } = require('../services/hark');
 const { createToken } = require('../middleware/auth');
 const { requireAuth } = require('../middleware/auth');
 
@@ -83,7 +84,7 @@ router.post('/einladung-annehmen', (req, res) => {
 
   // Admin-Benachrichtigung: Alle Admins laden und informieren
   const { sendePushUndMail } = require('../services/notify');
-  const admins = db.prepare(`SELECT id, username, email, ntfy_topic, email_notifications, pushover_user_key FROM users WHERE role = 'admin' AND is_active = 1`).all();
+  const admins = db.prepare(`SELECT id, username, email, ntfy_topic, email_notifications, pushover_user_key, hark_url FROM users WHERE role = 'admin' AND is_active = 1`).all();
   
   const inhalt = `Der Nutzer <strong>${user.username}</strong> (${user.email || 'keine E-Mail'}) hat soeben seine Einladung angenommen und das Konto aktiviert.`;
   
@@ -124,6 +125,7 @@ router.get('/ich', requireAuth, (req, res) => {
     ntfy_topic: req.user.ntfy_topic || null,
     email_notifications: req.user.email_notifications === 1,
     pushover_configured: !!req.user.pushover_user_key,
+    hark_configured: !!req.user.hark_url,
     has_schul_access: req.user.has_schul_access === 1,
     schul_poke_profile_id: req.user.schul_poke_profile_id,
     schul_dashboard_global_enabled: require('../db').getSetting('schul_dashboard_enabled') === 'true'
@@ -138,7 +140,7 @@ router.patch('/onboarding', requireAuth, (req, res) => {
 
 // PUT /api/auth/profil - Eigenes Profil aktualisieren
 router.put('/profil', requireAuth, (req, res) => {
-  const { anzeigename, ntfy_topic, email_notifications, pushover_enabled, pushover_user_key } = req.body;
+  const { anzeigename, ntfy_topic, email_notifications, pushover_enabled, pushover_user_key, hark_enabled, hark_url } = req.body;
   const ntfyVal = ntfy_topic && ntfy_topic.trim() !== '' ? ntfy_topic.trim() : null;
 
   if (ntfyVal && !isValidNtfyTopic(ntfyVal)) {
@@ -155,10 +157,21 @@ router.put('/profil', requireAuth, (req, res) => {
     ? (submittedPushoverKey || currentPushoverKey)
     : null;
 
-  db.prepare('UPDATE users SET display_name = ?, ntfy_topic = ?, email_notifications = ?, pushover_user_key = ? WHERE id = ?')
-    .run(anzeigename || null, ntfyVal, emailNotif, pushoverKey, req.user.id);
+  // Hark: Webhook-URL aus der Hark-App (https://hark.fyi/hooks/whk_…); leer lassen = gespeicherte behalten
+  const currentHarkUrl = db.prepare('SELECT hark_url FROM users WHERE id = ?').get(req.user.id)?.hark_url;
+  const submittedHarkUrl = typeof hark_url === 'string' ? hark_url.trim() : '';
+  if (hark_enabled && submittedHarkUrl && !bereinigeHarkUrl(submittedHarkUrl)) {
+    return res.status(400).json({ fehler: 'Die Hark-Webhook-URL sieht so aus: https://hark.fyi/hooks/whk_… (in der Hark-App beim Dienst kopieren).' });
+  }
+  if (hark_enabled && !submittedHarkUrl && !currentHarkUrl) {
+    return res.status(400).json({ fehler: 'Für Hark muss eine Webhook-URL eingetragen werden.' });
+  }
+  const harkUrl = hark_enabled ? (bereinigeHarkUrl(submittedHarkUrl) || currentHarkUrl) : null;
+
+  db.prepare('UPDATE users SET display_name = ?, ntfy_topic = ?, email_notifications = ?, pushover_user_key = ?, hark_url = ? WHERE id = ?')
+    .run(anzeigename || null, ntfyVal, emailNotif, pushoverKey, harkUrl, req.user.id);
   
-  logAudit(req.user.id, 'profile_updated', { anzeigename, ntfy_topic: ntfyVal, email_notifications: emailNotif });
+  logAudit(req.user.id, 'profile_updated', { anzeigename, ntfy_topic: ntfyVal, email_notifications: emailNotif, hark: !!harkUrl });
   
   res.json({ nachricht: 'Profil erfolgreich aktualisiert.' });
 });
