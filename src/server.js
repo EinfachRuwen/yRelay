@@ -10,6 +10,11 @@ const { starteReminderService } = require('./services/reminder');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+// Client-IP hinter Reverse Proxy: Standard ist eine Automatik (siehe src/services/login-schutz.js),
+// TRUST_PROXY überschreibt sie optional (z. B. "1" oder "false").
+const trustProxy = require('./services/login-schutz').expressTrustProxy();
+if (trustProxy !== null) app.set('trust proxy', trustProxy);
+
 // ─── Middleware ──────────────────────────────────────────────────────────────
 
 app.use(cors());

@@ -73,6 +73,8 @@ yRelay ist speziell für Cosmos Cloud optimiert - kein Port-Expose notwendig. La
 
 Cosmos Cloud routet den Traffic automatisch über sein internes Proxy-System.
 
+Für die Sperre gegen Fehlversuche ermittelt yRelay die echte Client-IP ohne weitere Einstellung: Kommt eine Anfrage aus einem privaten Netz (Cosmos, Docker, Traefik), zählt der letzte Eintrag in `X-Forwarded-For`, den der Proxy selbst anhängt; von öffentlichen Adressen wird der Header ignoriert. Wer den Container ohne Proxy direkt per Port-Freigabe erreichbar macht, setzt `TRUST_PROXY=false`. Steht vor Cosmos noch ein weiterer Proxy oder ein CDN (z. B. Cloudflare), passt `TRUST_PROXY` die Anzahl der vertrauenswürdigen Proxys an (z. B. `2`).
+
 ---
 
 ## Konfigurationsreferenz
@@ -94,6 +96,7 @@ Cosmos Cloud routet den Traffic automatisch über sein internes Proxy-System.
 | `APP_URL` | Öffentliche URL für Einladungslinks, zugleich Adresse des MCP-Servers (`<APP_URL>/mcp`) und OAuth-Issuer | `http://localhost:3000` |
 | `OWNER_NAME` | Name des Empfängers, erscheint in der Oberfläche („Nachricht an …“). Auch im Admin-Panel unter Einstellungen änderbar | Name des Admin-Kontos |
 | `PORT` | Interner App-Port | `3000` |
+| `TRUST_PROXY` | Optional. Wie `X-Forwarded-For` für die Client-IP gilt: leer = Automatik (letzter Eintrag nur hinter einem Proxy im privaten Netz), `false` = nie, sonst Express-Wert für `trust proxy` (z. B. `1`, `2` oder eine IP-Liste) | Automatik |
 
 ---
 
@@ -114,7 +117,7 @@ yRelay bringt einen eigenen MCP-Server mit. KI-Apps wie Claude, ChatGPT oder Har
 - **Verbinden:** In der App einen eigenen Connector bzw. MCP-Server mit der Adresse anlegen (Claude: Einstellungen, Connectors, „Custom Connector hinzufügen“; ChatGPT: Einstellungen, Apps und Connectors, Entwicklermodus, „Erstellen“ mit Authentifizierung OAuth; Hark: eigener MCP-Server). Client-ID und Secret leer lassen, die App registriert sich selbst. Danach öffnet sich die yRelay-Anmeldeseite: anmelden, Rechte wählen, erlauben.
 - **Rechte:** *Lesen* ist immer dabei. *Senden* (Nachrichten senden, beantworten, planen, Schul-Dashboard bedienen) ist vorausgewählt. *Notfall* ist aus und muss bewusst angehakt werden; auch dann löst jede Wichtig- oder Notfall-Meldung erst nach einem zweiten Aufruf mit Bestätigungscode aus, den die App nur nach deiner Zustimmung sendet.
 - **Übersicht und Trennen:** Nutzermenü, „Verbundene Apps“. Eine Passwortänderung trennt alle Apps.
-- **Grenzen:** Jede App sieht nur die Daten des angemeldeten Kontos. Verwaltungsfunktionen, Spielzüge, Datei-Uploads und Löschfunktionen gibt es über MCP nicht. Aufrufe sind begrenzt (60 pro Minute und Verbindung, 30 Sende-Aktionen und 5 Notfälle pro Stunde und Konto), ebenso Fehlversuche beim Anmelden (10 pro IP bzw. 5 pro Konto in 15 Minuten).
+- **Grenzen:** Jede App sieht nur die Daten des angemeldeten Kontos. Verwaltungsfunktionen, Spielzüge, Datei-Uploads und Löschfunktionen gibt es über MCP nicht. Aufrufe sind begrenzt (60 pro Minute und Verbindung, 30 Sende-Aktionen und 5 Notfälle pro Stunde und Konto), ebenso Fehlversuche beim Anmelden (10 pro IP bzw. 5 pro Konto in 15 Minuten, gemeinsam mit dem normalen Login).
 
 | Werkzeug | Recht | Zweck |
 |---|---|---|
@@ -160,7 +163,7 @@ Der **Server** spricht – nur wenn das jeweilige Feature eingerichtet ist – m
 | **Pingvin Share** (eigene URL) | Pingvin-Integration eingerichtet | Hochgeladene Dateien aus dem Schul-Chat |
 | **Hosting / Reverse Proxy / CDN** (z. B. Cloudflare, Cosmos Cloud) | je nach deinem Setup | IP-Adressen, Anfragedaten, ggf. TLS-Terminierung |
 
-**Gespeichert** werden lokal in SQLite (`data/`): Nutzerkonten (Benutzername, E-Mail, Passwort-Hash, Einstellungen wie ntfy-Topic/Pushover-Key/Hark-Webhook-URL), Nachrichten und Antworten, Spiel- und Schul-Dashboard-Daten, ein Audit-Protokoll von Admin-Aktionen (auch Verbinden und Trennen von Apps, fehlgeschlagene App-Anmeldungen und über MCP ausgelöste Sende-Aktionen mit App-Name), für verbundene MCP-Apps die Registrierung der App (Name, Adresse, Rücksprungadressen) sowie Verbindungen mit Rechten, Zeitpunkt der Verbindung und der letzten Nutzung und nur gehashte Tokens und Codes (abgelaufene werden nach einem Tag gelöscht, getrennte Verbindungen nach 30 Tagen), sowie tägliche Backups unter `data/backups/`. Im Browser liegen Anmelde-Token und Design-Wahl im `localStorage`. Server-Logs (Konsole) können bei Fehlern IP-Adressen enthalten. Für Rate-Limits (Anmeldung über die MCP-Anmeldeseite, Registrierung von Apps) hält der Server IP-Adressen und Benutzernamen bis zu einer Stunde im Arbeitsspeicher, nicht in der Datenbank.
+**Gespeichert** werden lokal in SQLite (`data/`): Nutzerkonten (Benutzername, E-Mail, Passwort-Hash, Einstellungen wie ntfy-Topic/Pushover-Key/Hark-Webhook-URL), Nachrichten und Antworten, Spiel- und Schul-Dashboard-Daten, ein Audit-Protokoll von Admin-Aktionen (auch Verbinden und Trennen von Apps, fehlgeschlagene App-Anmeldungen und über MCP ausgelöste Sende-Aktionen mit App-Name), für verbundene MCP-Apps die Registrierung der App (Name, Adresse, Rücksprungadressen) sowie Verbindungen mit Rechten, Zeitpunkt der Verbindung und der letzten Nutzung und nur gehashte Tokens und Codes (abgelaufene werden nach einem Tag gelöscht, getrennte Verbindungen nach 30 Tagen), sowie tägliche Backups unter `data/backups/`. Im Browser liegen Anmelde-Token und Design-Wahl im `localStorage`. Server-Logs (Konsole) können bei Fehlern IP-Adressen enthalten. Für Rate-Limits (Anmeldung, auch über die MCP-Anmeldeseite, Passwort ändern und vergessen, Einladungs- und Reset-Links, Registrierung von Apps) hält der Server IP-Adressen, Benutzernamen bzw. Konto-IDs und bei „Passwort vergessen“ die eingegebene E-Mail-Adresse bis zu einer Stunde im Arbeitsspeicher, nicht in der Datenbank. Fehlgeschlagene Anmeldungen landen ohne IP im Audit-Protokoll.
 
 ## Poke Payload-Format
 

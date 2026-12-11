@@ -8,28 +8,18 @@
 //   GET/DELETE /api/konto/verbundene-apps               (eigene Verbindungen ansehen und beenden)
 const express = require('express');
 const crypto = require('crypto');
-const bcrypt = require('bcryptjs');
 const { db, logAudit } = require('../db');
 const { requireAuth } = require('../middleware/auth');
 const { Begrenzer } = require('../services/rate-limit');
+const loginSchutz = require('../services/login-schutz');
 const oauth = require('../services/oauth');
 
 const router = express.Router();
 
-// Rate-Limits: Fehlversuche beim Login pro IP und pro Konto, Registrierungen pro IP
-const loginFehlerProIp = new Begrenzer({ max: 10, fensterMs: 15 * 60 * 1000 });
-const loginFehlerProKonto = new Begrenzer({ max: 5, fensterMs: 15 * 60 * 1000 });
+// Rate-Limits: Fehlversuche beim Login teilen sich die Zähler mit /api/auth/login (src/services/login-schutz.js)
 const registrierungenProIp = new Begrenzer({ max: 20, fensterMs: 60 * 60 * 1000 });
 const tokenAnfragenProIp = new Begrenzer({ max: 120, fensterMs: 60 * 1000 });
-
-// IP für Rate-Limits. Hinter einem Reverse Proxy (z. B. Cosmos) ist req.ip die Proxy-Adresse; dann zählt
-// der letzte Eintrag in X-Forwarded-For, den der Proxy selbst anhängt (vom Client nicht fälschbar).
-function clientIp(req) {
-  const ip = String(req.ip || req.socket?.remoteAddress || '');
-  const privat = /^(::ffff:)?(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)|^::1$|^f[cd][0-9a-f]{2}:/i.test(ip);
-  const weitergeleitet = String(req.get('x-forwarded-for') || '').split(',').map(t => t.trim()).filter(Boolean);
-  return privat && weitergeleitet.length ? weitergeleitet[weitergeleitet.length - 1] : ip;
-}
+const clientIp = loginSchutz.ipSchluessel;
 
 // Offene Autorisierungsanfragen (zwischen Anzeige der Seite und Absenden des Formulars)
 const ANFRAGE_DAUER_MS = 10 * 60 * 1000;
@@ -247,22 +237,28 @@ router.post('/oauth/authorize', (req, res) => {
 
   const benutzername = String(req.body.benutzername || '').trim().slice(0, 200);
   const passwort = String(req.body.passwort || '');
-  const kontoSchluessel = benutzername.toLowerCase();
   const nochmal = (fehler, status = 401) => freigabeSeite(res, { anfrageId, client, redirectUri: anfrage.redirectUri, scopes: anfrage.scopes, fehler, benutzername, status });
+  const gesperrt = sekunden => {
+    res.set('Retry-After', String(sekunden));
+    return nochmal(loginSchutz.sperrText(sekunden), 429);
+  };
 
-  if (loginFehlerProIp.gesperrt(clientIp(req)) || (kontoSchluessel && loginFehlerProKonto.gesperrt(kontoSchluessel))) {
-    return nochmal('Zu viele Fehlversuche. Bitte warte 15 Minuten und versuche es dann erneut.', 429);
+  if (!benutzername || !passwort) {
+    const warten = loginSchutz.loginWartezeit(req, null);
+    return warten ? gesperrt(warten) : nochmal('Benutzername und Passwort sind erforderlich.', 400);
   }
-  if (!benutzername || !passwort) return nochmal('Benutzername und Passwort sind erforderlich.', 400);
 
   const user = db.prepare('SELECT * FROM users WHERE (username = ? OR email = ?) AND is_active = 1').get(benutzername, benutzername);
-  if (!user || !user.password_hash || !bcrypt.compareSync(passwort, user.password_hash)) {
-    loginFehlerProIp.zaehle(clientIp(req));
-    if (kontoSchluessel) loginFehlerProKonto.zaehle(kontoSchluessel);
+  const kontoSchluessel = loginSchutz.kontoSchluessel(benutzername, user);
+  const warten = loginSchutz.loginWartezeit(req, kontoSchluessel);
+  if (warten) return gesperrt(warten);
+
+  if (!loginSchutz.passwortPasst(user, passwort)) {
+    const jetztGesperrt = loginSchutz.meldeLoginFehler(req, kontoSchluessel);
     logAudit(user?.id || null, 'oauth_login_fehlgeschlagen', { client: client.client_name || client.client_id });
-    return nochmal('Ungültige Anmeldedaten.');
+    return jetztGesperrt ? gesperrt(jetztGesperrt) : nochmal('Ungültige Anmeldedaten.');
   }
-  loginFehlerProKonto.zuruecksetzen(kontoSchluessel);
+  loginSchutz.meldeLoginErfolg(kontoSchluessel);
   offeneAnfragen.delete(anfrageId);
 
   const gewaehlt = ['senden', 'notfall'].filter(s => req.body[`scope_${s}`] === '1');
@@ -342,5 +338,5 @@ konto.delete('/verbundene-apps/:id', (req, res) => {
 });
 
 router.konto = konto;
-router._intern = { offeneAnfragen, loginFehlerProIp, loginFehlerProKonto, registrierungenProIp, tokenAnfragenProIp };
+router._intern = { offeneAnfragen, registrierungenProIp, tokenAnfragenProIp };
 module.exports = router;

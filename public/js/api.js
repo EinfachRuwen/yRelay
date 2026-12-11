@@ -59,6 +59,11 @@ const API = {
         const fehler = new Error(json.fehler || `Serverfehler ${antwort.status}`);
         fehler.status = antwort.status;
         fehler.daten = json;
+        if (antwort.status === 429) {
+          // Wartezeit in Sekunden (Retry-After oder Feld wartezeit_sekunden)
+          const warten = Number(antwort.headers.get('Retry-After')) || Number(json.wartezeit_sekunden) || 0;
+          fehler.wartezeit = warten > 0 ? warten : null;
+        }
         throw fehler;
       }
 

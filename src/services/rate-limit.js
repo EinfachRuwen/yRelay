@@ -1,5 +1,5 @@
 // Einfache Rate-Limits im Speicher (ein Container, keine externe Abhängigkeit).
-// Muster wie beim Hark-Test in src/routes/auth.js: Zeitstempel pro Schlüssel in einem Zeitfenster.
+// Gleitendes Zeitfenster: Zeitstempel pro Schlüssel, ältere als das Fenster fallen heraus.
 
 class Begrenzer {
   constructor({ max, fensterMs }) {
@@ -20,6 +20,15 @@ class Begrenzer {
     return this._aktuell(schluessel).length >= this.max;
   }
 
+  /** Millisekunden, bis wieder ein Versuch frei ist (0, wenn nicht gesperrt). */
+  wartezeitMs(schluessel) {
+    const liste = this._aktuell(schluessel);
+    if (liste.length < this.max) return 0;
+    // Frei wird es, sobald so viele Einträge herausgefallen sind, dass wieder einer unter das Limit passt
+    const massgeblich = liste[liste.length - this.max];
+    return Math.max(0, massgeblich + this.fensterMs - Date.now());
+  }
+
   /** Zählt einen Versuch. */
   zaehle(schluessel) {
     const liste = this._aktuell(schluessel);
@@ -28,7 +37,7 @@ class Begrenzer {
     if (this.eintraege.size > 10000) this._aufraeumen();
   }
 
-  /** Zählt und meldet, ob das Limit danach überschritten ist. */
+  /** Zählt und meldet, ob der Versuch noch erlaubt war (false = Limit erreicht, nicht gezählt). */
   pruefeUndZaehle(schluessel) {
     if (this.gesperrt(schluessel)) return false;
     this.zaehle(schluessel);
@@ -37,6 +46,11 @@ class Begrenzer {
 
   zuruecksetzen(schluessel) {
     this.eintraege.delete(schluessel);
+  }
+
+  /** Alle Zähler leeren (nur für Tests). */
+  leeren() {
+    this.eintraege.clear();
   }
 
   _aufraeumen() {
