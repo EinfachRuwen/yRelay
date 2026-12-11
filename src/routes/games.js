@@ -489,4 +489,6 @@ router.post('/admin/config', (req, res) => {
   res.json({ erfolg: true });
 });
 
+router.pruefeSpielZugriff = pruefeSpielZugriff;
+router.SPIEL_META = SPIEL_META;
 module.exports = router;

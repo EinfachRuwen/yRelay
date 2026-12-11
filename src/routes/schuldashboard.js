@@ -51,13 +51,17 @@ router.get('/stream', (req, res) => {
   });
 });
 
+// Liefert null, wenn der Nutzer das Schul-Dashboard nutzen darf, sonst { status, fehler }.
+function schulZugriffFehler(user) {
+  if (getSetting('schul_dashboard_enabled') !== 'true') return { status: 404, fehler: 'Das Schul-Dashboard ist deaktiviert.' };
+  if (!user?.has_schul_access) return { status: 403, fehler: 'Kein Zugriff auf das Schul-Dashboard.' };
+  return null;
+}
+
 function pruefeSchulZugriff(req, res) {
-  if (getSetting('schul_dashboard_enabled') !== 'true') {
-    res.status(404).json({ fehler: 'Das Schul-Dashboard ist deaktiviert.' });
-    return false;
-  }
-  if (!req.user.has_schul_access) {
-    res.status(403).json({ fehler: 'Kein Zugriff auf das Schul-Dashboard.' });
+  const problem = schulZugriffFehler(req.user);
+  if (problem) {
+    res.status(problem.status).json({ fehler: problem.fehler });
     return false;
   }
   return true;
@@ -483,36 +487,41 @@ router.get('/integration', (req, res) => {
 });
 
 // POST /api/schuldashboard/modus - Schulmodus umschalten
-router.post('/modus', async (req, res) => {
-  if (!pruefeSchulZugriff(req, res)) return;
-  const { aktiv, modus } = req.body;
+async function setzeSchulmodus(user, { aktiv, modus, audit = {} }) {
+  const req = { user };
   const integration = holeOderErzeugeIntegration(req);
-  if (!integration) return res.status(409).json({ fehler: 'Für das Schul-Dashboard ist kein Poke-Profil verfügbar.' });
+  if (!integration) return { erfolg: false, status: 409, fehler: 'Für das Schul-Dashboard ist kein Poke-Profil verfügbar.' };
   if (modus && !['auto', 'manual_on', 'manual_off'].includes(modus)) {
-    return res.status(400).json({ fehler: 'Ungültiger Schulmodus.' });
+    return { erfolg: false, status: 400, fehler: 'Ungültiger Schulmodus.' };
   }
   const neuerModus = modus || (aktiv ? 'manual_on' : 'manual_off');
   db.prepare('UPDATE schul_integrationen SET modus = ? WHERE id = ?')
     .run(neuerModus, integration.integration.id);
-  
+  integration.integration.modus = neuerModus;
+
   // Poke benachrichtigen, dass der Modus geändert wurde
   const inhalt = neuerModus === 'auto'
     ? schulApiAnleitung(req, integration)
-    : aktiv
+    : neuerModus === 'manual_on'
     ? schulApiAnleitung(req, integration)
     : 'Der Schulmodus ist jetzt deaktiviert. Sende keine Schul-Dashboard-Updates mehr, bis ich ihn wieder aktiviere.';
-  
-  let pokeProfile = null;
-  pokeProfile = integration?.profil || null;
 
   try {
-    await sendeSchulNachricht(req.user, inhalt, pokeProfile);
+    await sendeSchulNachricht(user, inhalt, integration?.profil || null);
   } catch(e) {
     console.error('Fehler beim Senden der Modusänderung an Poke:', e);
   }
 
-  logAudit(req.user.id, 'schulmodus_toggle', { aktiv: neuerModus === 'manual_on', modus: neuerModus });
-  res.json({ erfolg: true, aktiv: istSchulmodusAktiv(integration.integration), modus: neuerModus });
+  logAudit(user.id, 'schulmodus_toggle', { aktiv: neuerModus === 'manual_on', modus: neuerModus, ...audit });
+  return { erfolg: true, aktiv: istSchulmodusAktiv(integration.integration), modus: neuerModus };
+}
+
+router.post('/modus', async (req, res) => {
+  if (!pruefeSchulZugriff(req, res)) return;
+  const { aktiv, modus } = req.body;
+  const ergebnis = await setzeSchulmodus(req.user, { aktiv, modus });
+  if (!ergebnis.erfolg) return res.status(ergebnis.status).json({ fehler: ergebnis.fehler });
+  res.json({ erfolg: true, aktiv: ergebnis.aktiv, modus: ergebnis.modus });
 });
 
 // POST /api/schuldashboard/aktion - Aktion ausführen (z.B. Termin eintragen)
@@ -552,14 +561,12 @@ router.post('/aktion', async (req, res) => {
 });
 
 // POST /api/schuldashboard/chat - Nutzer sendet Chat-Nachricht an Poke
-router.post('/chat', async (req, res) => {
-  if (!pruefeSchulZugriff(req, res)) return;
-  const { nachricht } = req.body;
+async function sendeSchulChat(user, nachricht, audit = {}) {
   if (typeof nachricht !== 'string' || !nachricht.trim()) {
-    return res.status(400).json({ fehler: 'Nachricht darf nicht leer sein.' });
+    return { erfolg: false, status: 400, fehler: 'Nachricht darf nicht leer sein.' };
   }
-  const integration = holeOderErzeugeIntegration(req);
-  if (!integration) return res.status(409).json({ fehler: 'Kein Poke-Profil verfügbar.' });
+  const integration = holeOderErzeugeIntegration({ user });
+  if (!integration) return { erfolg: false, status: 409, fehler: 'Kein Poke-Profil verfügbar.' };
 
   // Nutzer-Nachricht in Chat-History speichern
   db.prepare('INSERT INTO schul_chat (integration_id, absender, inhalt) VALUES (?, ?, ?)')
@@ -568,17 +575,24 @@ router.post('/chat', async (req, res) => {
   const befehl = `[SCHUL-DASHBOARD CHAT] ${nachricht.trim()}`;
 
   let pokeProfile = integration.profil;
-  if (req.user.schul_poke_profile_id) {
-    pokeProfile = db.prepare('SELECT * FROM poke_profiles WHERE id = ?').get(req.user.schul_poke_profile_id) || pokeProfile;
+  if (user.schul_poke_profile_id) {
+    pokeProfile = db.prepare('SELECT * FROM poke_profiles WHERE id = ?').get(user.schul_poke_profile_id) || pokeProfile;
   }
 
   try {
-    await sendeSchulNachricht(req.user, befehl, pokeProfile);
-    logAudit(req.user.id, 'schul_chat_nachricht', { laenge: nachricht.length });
-    res.json({ erfolg: true });
+    await sendeSchulNachricht(user, befehl, pokeProfile);
+    logAudit(user.id, 'schul_chat_nachricht', { laenge: nachricht.length, ...audit });
+    return { erfolg: true };
   } catch(e) {
-    res.status(500).json({ fehler: e.message });
+    return { erfolg: false, status: 500, fehler: e.message };
   }
+}
+
+router.post('/chat', async (req, res) => {
+  if (!pruefeSchulZugriff(req, res)) return;
+  const ergebnis = await sendeSchulChat(req.user, req.body.nachricht);
+  if (!ergebnis.erfolg) return res.status(ergebnis.status).json({ fehler: ergebnis.fehler });
+  res.json({ erfolg: true });
 });
 
 // DELETE /api/schuldashboard/chat - Chat-Verlauf löschen
@@ -612,32 +626,37 @@ router.delete('/pings', (req, res) => {
   res.json({ erfolg: true });
 });
 // PATCH /api/schuldashboard/aufgaben/:id/erledigt - Aufgabe abhaken/ent-abhaken
-router.patch('/aufgaben/:id/erledigt', async (req, res) => {
-  if (!pruefeSchulZugriff(req, res)) return;
-  const integration = holeOderErzeugeIntegration(req);
-  if (!integration) return res.status(409).json({ fehler: 'Kein Poke-Profil verfügbar.' });
-  
-  const { erledigt } = req.body;
+async function setzeAufgabeErledigt(user, aufgabeId, erledigt) {
+  const integration = holeOderErzeugeIntegration({ user });
+  if (!integration) return { erfolg: false, status: 409, fehler: 'Kein Poke-Profil verfügbar.' };
+
   const aufgabe = db.prepare('SELECT * FROM schul_aufgaben_cache WHERE id = ? AND integration_id = ?')
-    .get(req.params.id, integration.integration.id);
-    
-  if (!aufgabe) return res.status(404).json({ fehler: 'Aufgabe nicht gefunden.' });
-  
+    .get(aufgabeId, integration.integration.id);
+  if (!aufgabe) return { erfolg: false, status: 404, fehler: 'Aufgabe nicht gefunden.' };
+
   db.prepare('UPDATE schul_aufgaben_cache SET erledigt = ? WHERE id = ? AND integration_id = ?')
-    .run(erledigt ? 1 : 0, req.params.id, integration.integration.id);
-    
+    .run(erledigt ? 1 : 0, aufgabe.id, integration.integration.id);
+
   // Poke benachrichtigen
   try {
     const statusText = erledigt ? 'erledigt' : 'wieder als offen markiert';
     const text = `Der Nutzer hat die Aufgabe "${aufgabe.titel}" auf dem Schul-Dashboard als ${statusText} markiert.`;
-    await sendeSchulNachricht(req.user, text, integration.profil);
+    await sendeSchulNachricht(user, text, integration.profil);
   } catch (e) {
     console.error('[Schul-Dashboard] Fehler beim Benachrichtigen von Poke über Aufgabe:', e.message);
   }
-  
+
   notifyClients(integration.integration.id, 'update');
+  return { erfolg: true, titel: aufgabe.titel };
+}
+
+router.patch('/aufgaben/:id/erledigt', async (req, res) => {
+  if (!pruefeSchulZugriff(req, res)) return;
+  const ergebnis = await setzeAufgabeErledigt(req.user, req.params.id, req.body.erledigt);
+  if (!ergebnis.erfolg) return res.status(ergebnis.status).json({ fehler: ergebnis.fehler });
   res.json({ erfolg: true });
 });
+
 // POST /api/schuldashboard/upload - Datei via Pingvin Share hochladen
 router.post('/upload', upload.single('file'), async (req, res) => {
   if (!pruefeSchulZugriff(req, res)) return;
@@ -722,4 +741,11 @@ router.post('/upload', upload.single('file'), async (req, res) => {
 });
 
 router.aktualisiereAutomatischeSchulmodi = aktualisiereAutomatischeSchulmodi;
+router.schulZugriffFehler = schulZugriffFehler;
+router.holeSchulProfil = holeSchulProfil;
+router.istSchulmodusAktiv = istSchulmodusAktiv;
+router.heutigesDatum = heutigesDatum;
+router.setzeSchulmodus = setzeSchulmodus;
+router.sendeSchulChat = sendeSchulChat;
+router.setzeAufgabeErledigt = setzeAufgabeErledigt;
 module.exports = router;

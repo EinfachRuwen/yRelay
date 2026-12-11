@@ -366,6 +366,58 @@ ensureColumn('schul_integrationen', 'versand_retry_at', 'versand_retry_at DATETI
 ensureColumn('schul_stundenplan', 'lehrer', 'lehrer TEXT');
 ensureColumn('schul_integrationen', 'zuletzt_aktualisiert', 'zuletzt_aktualisiert DATETIME');
 
+// Feature: MCP-Server mit OAuth 2.1 (verbundene Apps wie Claude, ChatGPT, Hark).
+// Tokens und Codes werden nur als SHA-256-Hash gespeichert.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS oauth_clients (
+    client_id TEXT PRIMARY KEY,
+    client_secret_hash TEXT,
+    client_name TEXT,
+    client_uri TEXT,
+    redirect_uris TEXT NOT NULL,
+    grant_types TEXT NOT NULL DEFAULT '["authorization_code","refresh_token"]',
+    token_endpoint_auth_method TEXT NOT NULL DEFAULT 'none',
+    erstellt_am INTEGER NOT NULL,
+    zuletzt_genutzt INTEGER
+  );
+
+  CREATE TABLE IF NOT EXISTS oauth_grants (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+    scope TEXT NOT NULL,
+    resource TEXT,
+    erstellt_am INTEGER NOT NULL,
+    zuletzt_genutzt INTEGER,
+    widerrufen_am INTEGER
+  );
+
+  CREATE TABLE IF NOT EXISTS oauth_codes (
+    code_hash TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    redirect_uri TEXT NOT NULL,
+    code_challenge TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    resource TEXT,
+    laeuft_ab INTEGER NOT NULL,
+    eingeloest_am INTEGER,
+    grant_id INTEGER
+  );
+
+  CREATE TABLE IF NOT EXISTS oauth_tokens (
+    token_hash TEXT PRIMARY KEY,
+    grant_id INTEGER NOT NULL REFERENCES oauth_grants(id) ON DELETE CASCADE,
+    typ TEXT NOT NULL CHECK(typ IN ('access', 'refresh')),
+    laeuft_ab INTEGER NOT NULL,
+    erstellt_am INTEGER NOT NULL,
+    widerrufen_am INTEGER
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_oauth_grants_user ON oauth_grants(user_id);
+  CREATE INDEX IF NOT EXISTS idx_oauth_tokens_grant ON oauth_tokens(grant_id);
+`);
+
 // Migration: poke_profile_id zu messages hinzufügen
 ensureColumn('messages', 'poke_profile_id', 'poke_profile_id INTEGER REFERENCES poke_profiles(id) ON DELETE SET NULL');
 

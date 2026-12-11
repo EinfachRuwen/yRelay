@@ -72,6 +72,13 @@ app.use((err, req, res, next) => {
 });
 app.use(express.urlencoded({ extended: true }));
 
+// ─── MCP-Server mit OAuth 2.1 (verbundene Apps wie Claude, ChatGPT, Hark) ────
+// Discovery unter /.well-known/…, Anmeldung unter /oauth/…, MCP unter /mcp (gleicher Port).
+const oauthRouter = require('./routes/oauth');
+app.use(oauthRouter);
+app.use('/api/konto', oauthRouter.konto);
+app.use('/mcp', cors({ exposedHeaders: ['WWW-Authenticate', 'Mcp-Session-Id', 'Mcp-Protocol-Version'] }), require('./routes/mcp'));
+
 // Statische Dateien (Frontend)
 // index: false, damit wir index.html unten manuell mit Cache-Buster ausliefern können
 app.use(express.static(path.join(__dirname, '../public'), { index: false }));
@@ -83,6 +90,9 @@ app.use('/vendor/quill', express.static(path.join(vendorPaket('quill'), 'dist'),
 app.get('/vendor/quill/LICENSE', (req, res) => res.type('text/plain').sendFile(path.join(vendorPaket('quill'), 'LICENSE')));
 app.use('/vendor/canvas-confetti', express.static(path.join(vendorPaket('canvas-confetti'), 'dist'), { index: false }));
 app.get('/vendor/canvas-confetti/LICENSE', (req, res) => res.type('text/plain').sendFile(path.join(vendorPaket('canvas-confetti'), 'LICENSE')));
+
+// Unbekannte /.well-known-Pfade nicht mit der SPA beantworten (OAuth-Clients erwarten 404 statt HTML)
+app.use('/.well-known', (req, res) => res.status(404).json({ fehler: 'Nicht gefunden.' }));
 
 // ─── API-Routes ──────────────────────────────────────────────────────────────
 

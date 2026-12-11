@@ -655,261 +655,63 @@ router.post('/game-move/:gameId/:token', async (req, res) => {
   res.json({ erfolg: true, augenzahl: ergebnis.augenzahl, state: antwortState, nachricht });
 });
 
-// ─── GET /api/webhooks/poke-data/wetter?token=TOKEN ─────────────────────────
-router.get('/poke-data/wetter', async (req, res) => {
+// ─── Agenten-Daten per Token-URL (/api/webhooks/poke-data/*?token=TOKEN) ────
+// Bleiben für Poke & Co. erhalten. Dieselben Daten gibt es angemeldet über den MCP-Server (/mcp).
+const agentenDaten = require('../services/agenten-daten');
+
+// Prüft das Token einer Schul-Integration; liefert die Nutzer-ID oder sendet 401/403.
+function nutzerAusDatenToken(req, res) {
   const token = req.query.token;
-  if (!token) return res.status(401).json({ fehler: 'Token fehlt.' });
-
-  const integration = db.prepare(`
-    SELECT si.nutzer_id FROM schul_integrationen si WHERE si.token = ?
-  `).get(token);
-  if (!integration) return res.status(403).json({ fehler: 'Ungültiger Token.' });
-
-  const nutzer = db.prepare('SELECT schul_wetter_ort FROM users WHERE id = ?').get(integration.nutzer_id);
-  const suchOrt = req.query.ort || nutzer?.schul_wetter_ort;
-  
-  if (!suchOrt) {
-    return res.status(404).json({ fehler: 'Kein Ort angegeben (Parameter ?ort=X) und kein Standardort im Dashboard konfiguriert.' });
-  }
-
-  try {
-    const geoRes = await fetch(`https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(suchOrt)}&format=json&limit=1`, {
-      headers: { 'User-Agent': 'yRelay/1.0' }
-    });
-    const geo = await geoRes.json();
-    if (!geo.length) return res.status(404).json({ fehler: `Ort '${suchOrt}' nicht gefunden.` });
-    const { lat, lon, display_name } = geo[0];
-
-    const heuteStr = new Date().toISOString().split('T')[0];
-    const in7Tagen = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
-    
-    // Brightsky API (offizielle DWD Daten)
-    const wetterRes = await fetch(`https://api.brightsky.dev/weather?lat=${lat}&lon=${lon}&date=${heuteStr}&last_date=${in7Tagen}`);
-    const data = await wetterRes.json();
-    
-    if (!data.weather || data.weather.length === 0) {
-      return res.status(404).json({ fehler: 'Keine DWD Wetterdaten für diesen Ort gefunden.' });
-    }
-
-    // Aktuelles Wetter (nächster passender Stundenwert)
-    const jetzt = new Date().toISOString();
-    let cw = data.weather[0];
-    for (const w of data.weather) {
-      if (w.timestamp >= jetzt) { cw = w; break; }
-    }
-
-    // Täglich aggregieren für die Vorhersage
-    const dailyMap = {};
-    for (const w of data.weather) {
-      const day = w.timestamp.split('T')[0];
-      if (!dailyMap[day]) {
-        dailyMap[day] = { min: 999, max: -999, precip: 0, conditions: {} };
-      }
-      const d = dailyMap[day];
-      if (w.temperature !== null && w.temperature < d.min) d.min = w.temperature;
-      if (w.temperature !== null && w.temperature > d.max) d.max = w.temperature;
-      if (w.precipitation) d.precip += w.precipitation;
-      if (w.condition) {
-        d.conditions[w.condition] = (d.conditions[w.condition] || 0) + 1;
-      }
-    }
-
-    const vorhersage = [];
-    for (const day of Object.keys(dailyMap).sort().slice(0, 7)) {
-      const d = dailyMap[day];
-      // Häufigste Bedingung finden
-      let bestCond = 'unbekannt';
-      let maxCond = 0;
-      for (const [cond, count] of Object.entries(d.conditions)) {
-        if (count > maxCond && cond !== 'dry') { // 'dry' ignorieren, falls es aussagekräftigere gibt
-          maxCond = count; 
-          bestCond = cond; 
-        }
-      }
-      if (bestCond === 'unbekannt' && d.conditions['dry']) bestCond = 'dry';
-
-      vorhersage.push({
-        datum: day,
-        zustand: bestCond,
-        max_temp: d.max === -999 ? null : Math.round(d.max),
-        min_temp: d.min === 999 ? null : Math.round(d.min),
-        niederschlag_mm: Math.round(d.precip * 10) / 10
-      });
-    }
-
-    res.json({
-      ort: display_name.split(',')[0],
-      quelle: 'Deutscher Wetterdienst (DWD)',
-      aktuell: {
-        temperatur: cw.temperature !== null ? Math.round(cw.temperature) : null,
-        zustand: cw.condition || 'unbekannt',
-        wind_kmh: cw.wind_speed !== null ? Math.round(cw.wind_speed) : null
-      },
-      vorhersage: vorhersage
-    });
-  } catch (e) {
-    res.status(500).json({ fehler: 'Wetterdaten konnten nicht abgerufen werden: ' + e.message });
-  }
-});
-
-// ─── GET /api/webhooks/poke-data/abfahrten?token=TOKEN ──────────────────────
-router.get('/poke-data/abfahrten', async (req, res) => {
-  const token = req.query.token;
-  if (!token) return res.status(401).json({ fehler: 'Token fehlt.' });
-
+  if (!token) { res.status(401).json({ fehler: 'Token fehlt.' }); return null; }
   const integration = db.prepare('SELECT nutzer_id FROM schul_integrationen WHERE token = ?').get(token);
-  if (!integration) return res.status(403).json({ fehler: 'Ungültiger Token.' });
+  if (!integration) { res.status(403).json({ fehler: 'Ungültiger Token.' }); return null; }
+  return integration.nutzer_id;
+}
 
-  const nutzer = db.prepare('SELECT schul_haltestelle_id, schul_haltestelle_name FROM users WHERE id = ?').get(integration.nutzer_id);
-  if (!nutzer?.schul_haltestelle_id) return res.status(404).json({ fehler: 'Keine Haltestelle konfiguriert.' });
+function sendeDatenFehler(res, err) {
+  res.status(err.status || 500).json({ fehler: err.message });
+}
 
+// GET /api/webhooks/poke-data/wetter?token=TOKEN&ort=X
+router.get('/poke-data/wetter', async (req, res) => {
+  const nutzerId = nutzerAusDatenToken(req, res);
+  if (!nutzerId) return;
+  const nutzer = db.prepare('SELECT schul_wetter_ort FROM users WHERE id = ?').get(nutzerId);
   try {
-    const url = `https://openservice-test.vrr.de/standard/XML_DM_REQUEST?outputFormat=JSON&type_dm=stopID&name_dm=${encodeURIComponent(nutzer.schul_haltestelle_id)}&mode=direct&useRealtime=1&limit=10`;
-    const efaRes = await fetch(url, { headers: { 'User-Agent': 'yRelay/1.0' } });
-    const data = await efaRes.json();
-    const liste = Array.isArray(data?.departureList) ? data.departureList : [data?.departureList].filter(Boolean);
-
-    const abfahrten = liste.slice(0, 10).map(dep => {
-      const dt = dep.dateTime, rdt = dep.realDateTime;
-      const planZeit = dt ? `${String(dt.hour).padStart(2,'0')}:${String(dt.minute).padStart(2,'0')}` : null;
-      const echtZeit = rdt ? `${String(rdt.hour).padStart(2,'0')}:${String(rdt.minute).padStart(2,'0')}` : null;
-      let verspaetung = 0;
-      if (dt && rdt) verspaetung = (parseInt(rdt.hour)*60+parseInt(rdt.minute)) - (parseInt(dt.hour)*60+parseInt(dt.minute));
-      return { linie: dep.servingLine?.number || '?', ziel: dep.servingLine?.direction || '?', planZeit, echtZeit, verspaetung };
-    });
-
-    res.json({ haltestelle: nutzer.schul_haltestelle_name, abfahrten });
-  } catch (e) {
-    res.status(500).json({ fehler: 'Abfahrten konnten nicht abgerufen werden.' });
-  }
+    res.json(await agentenDaten.wetter(req.query.ort || nutzer?.schul_wetter_ort));
+  } catch (err) { sendeDatenFehler(res, err); }
 });
 
-// ─── GET /api/webhooks/poke-data/verbindung?token=TOKEN&von=X&nach=Y&datum=YYYY-MM-DD&zeit=HH:MM
+// GET /api/webhooks/poke-data/abfahrten?token=TOKEN
+router.get('/poke-data/abfahrten', async (req, res) => {
+  const nutzerId = nutzerAusDatenToken(req, res);
+  if (!nutzerId) return;
+  const nutzer = db.prepare('SELECT schul_haltestelle_id, schul_haltestelle_name FROM users WHERE id = ?').get(nutzerId);
+  try {
+    res.json(await agentenDaten.abfahrten(nutzer?.schul_haltestelle_id, nutzer?.schul_haltestelle_name));
+  } catch (err) { sendeDatenFehler(res, err); }
+});
+
+// GET /api/webhooks/poke-data/verbindung?token=TOKEN&von=X&nach=Y&datum=YYYY-MM-DD&zeit=HH:MM
 router.get('/poke-data/verbindung', async (req, res) => {
   const { token, von, nach, datum, zeit } = req.query;
   if (!token) return res.status(401).json({ fehler: 'Token fehlt.' });
   if (!von || !nach) return res.status(400).json({ fehler: 'Parameter "von" und "nach" sind erforderlich.' });
-
-  const integration = db.prepare('SELECT nutzer_id FROM schul_integrationen WHERE token = ?').get(token);
-  if (!integration) return res.status(403).json({ fehler: 'Ungültiger Token.' });
-
-  // Hilfsfunktion zum Auflösen von Adressen/Namen in EFA-IDs oder saubere Namen
-  async function resolveLocation(query) {
-    if (/^\d+$/.test(query)) return { type: 'stop', name: query };
-    try {
-      const url = `https://openservice-test.vrr.de/standard/XML_STOPFINDER_REQUEST?outputFormat=JSON&type_sf=any&name_sf=${encodeURIComponent(query)}&anyObjFilter_sf=0`;
-      const sfRes = await fetch(url, { headers: { 'User-Agent': 'yRelay/1.0' }});
-      const data = await sfRes.json();
-      const pts = Array.isArray(data.stopFinder?.points?.point) ? data.stopFinder.points.point : [data.stopFinder?.points?.point].filter(Boolean);
-      if (pts.length > 0) {
-        const best = pts[0];
-        if (best.type === 'stop' && best.stateless) return { type: 'stop', name: best.stateless };
-        if (best.stateless) return { type: 'any', name: best.stateless };
-        if (best.name) return { type: 'any', name: best.name + (best.city ? ', ' + best.city : '') };
-      }
-    } catch(e) {}
-    return { type: 'any', name: query };
-  }
-
+  if (!nutzerAusDatenToken(req, res)) return;
   try {
-    const vonRes = await resolveLocation(von);
-    const nachRes = await resolveLocation(nach);
-
-    let params = `outputFormat=JSON&sessionID=0&requestID=0&type_origin=${vonRes.type}&name_origin=${encodeURIComponent(vonRes.name)}&type_destination=${nachRes.type}&name_destination=${encodeURIComponent(nachRes.name)}`;
-    
-    // Datum und Zeit
-    const jetzt = new Date();
-    let itdDate = `${jetzt.getFullYear()}${String(jetzt.getMonth()+1).padStart(2,'0')}${String(jetzt.getDate()).padStart(2,'0')}`;
-    let itdTime = `${String(jetzt.getHours()).padStart(2,'0')}${String(jetzt.getMinutes()).padStart(2,'0')}`;
-    
-    if (datum && /^\d{4}-\d{2}-\d{2}$/.test(datum)) {
-      itdDate = datum.replace(/-/g, '');
-    }
-    if (zeit && /^\d{1,2}:\d{2}$/.test(zeit)) {
-      const [h, m] = zeit.split(':');
-      itdTime = `${h.padStart(2,'0')}${m.padStart(2,'0')}`;
-    }
-    params += `&itdDate=${itdDate}&itdTime=${itdTime}&itdTripDateTimeDepArr=dep`;
-
-    const efaRes = await fetch(`https://openservice-test.vrr.de/standard/XML_TRIP_REQUEST2?${params}`, {
-      headers: { 'User-Agent': 'yRelay/1.0' }
-    });
-    const data = await efaRes.json();
-
-    const rawTrips = data?.trips?.trip || data?.trips?.trips || data?.trips?.tripList || data?.trips || [];
-    const trips = Array.isArray(rawTrips) ? rawTrips : [rawTrips].filter(Boolean);
-
-    const verbindungen = trips.slice(0, 5).map(trip => {
-      const legs = Array.isArray(trip.legs) ? trip.legs : [trip.legs].filter(Boolean);
-      const ersterLeg = legs[0];
-      const letzterLeg = legs[legs.length - 1];
-
-      const abfahrt = ersterLeg?.points?.[0]?.dateTime?.time || ersterLeg?.points?.find?.(p => p.usage === 'departure')?.dateTime?.time;
-      const ankunft = letzterLeg?.points?.[1]?.dateTime?.time || letzterLeg?.points?.find?.(p => p.usage === 'arrival')?.dateTime?.time;
-
-      const abschnitte = legs.map(leg => {
-        const vonPunkt = Array.isArray(leg.points) ? leg.points.find(p => p.usage === 'departure') : leg.points?.[0];
-        const nachPunkt = Array.isArray(leg.points) ? leg.points.find(p => p.usage === 'arrival') : leg.points?.[1];
-        return {
-          linie: leg.mode?.number || leg.mode?.name || 'Fußweg',
-          typ: leg.mode?.product || 'unbekannt',
-          von: vonPunkt?.name || vonPunkt?.nameWO || '?',
-          ab: vonPunkt?.dateTime?.time || null,
-          nach: nachPunkt?.name || nachPunkt?.nameWO || '?',
-          an: nachPunkt?.dateTime?.time || null,
-          gleis: vonPunkt?.platformName || null,
-        };
-      });
-
-      let preis = null;
-      const fare = trip.itdFare?.fares?.fare;
-      if (fare?.fareAdult) preis = { erwachsene: `${fare.fareAdult} €`, kind: `${fare.fareChild} €` };
-
-      return {
-        abfahrt: abfahrt || null,
-        ankunft: ankunft || null,
-        dauer: trip.duration || null,
-        umstiege: parseInt(trip.interchange) || 0,
-        von: ersterLeg?.points?.[0]?.name || von,
-        nach: letzterLeg?.points?.[1]?.name || nach,
-        abschnitte,
-        preis,
-      };
-    });
-
-    res.json({ verbindungen, von, nach });
-  } catch (e) {
-    res.status(500).json({ fehler: 'Verbindungsauskunft konnte nicht abgerufen werden: ' + e.message });
-  }
+    res.json(await agentenDaten.verbindung({ von, nach, datum, zeit }));
+  } catch (err) { sendeDatenFehler(res, err); }
 });
 
-// ─── GET /api/webhooks/poke-data/haltestellen?token=TOKEN&q=Bielefeld ────────
+// GET /api/webhooks/poke-data/haltestellen?token=TOKEN&q=Bielefeld
 router.get('/poke-data/haltestellen', async (req, res) => {
   const { token, q } = req.query;
   if (!token) return res.status(401).json({ fehler: 'Token fehlt.' });
   if (!q || q.length < 2) return res.status(400).json({ fehler: 'Suchbegriff "q" muss mindestens 2 Zeichen haben.' });
-
-  const integration = db.prepare('SELECT nutzer_id FROM schul_integrationen WHERE token = ?').get(token);
-  if (!integration) return res.status(403).json({ fehler: 'Ungültiger Token.' });
-
+  if (!nutzerAusDatenToken(req, res)) return;
   try {
-    const url = `https://openservice-test.vrr.de/standard/XML_STOPFINDER_REQUEST?outputFormat=JSON&type_sf=any&name_sf=${encodeURIComponent(q)}`;
-    const efaRes = await fetch(url, { headers: { 'User-Agent': 'yRelay/1.0' } });
-    const data = await efaRes.json();
-
-    let punkte = data?.stopFinder?.points?.point || data?.stopFinder?.points || [];
-    if (!Array.isArray(punkte)) punkte = [punkte];
-
-    const haltestellen = punkte.filter(p => p.type === 'stop' || p.anyType === 'stop').slice(0, 10).map(p => ({
-      id: p.ref?.id || p.stateless,
-      name: p.name,
-      ort: p.ref?.place || p.place || null,
-    }));
-
-    res.json({ haltestellen, suchanfrage: q });
-  } catch (e) {
-    res.status(500).json({ fehler: 'Haltestellensuche fehlgeschlagen.' });
-  }
+    res.json(await agentenDaten.haltestellen(q));
+  } catch (err) { sendeDatenFehler(res, err); }
 });
 
 module.exports = router;

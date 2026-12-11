@@ -68,47 +68,59 @@ function ladeNutzerPokeProfil(nutzerId, profilId = null) {
   `).get(nutzerId) || db.prepare('SELECT * FROM poke_profiles WHERE ist_standard = 1 LIMIT 1').get();
 }
 
-// POST /api/nachrichten/senden - Freie Nachricht an Poke senden
-router.post('/senden', async (req, res) => {
-  const { inhalt, originalTranskript } = req.body;
+const DIKTAT_HINWEIS = '\n\n[System-Hinweis: Diese Nachricht wurde per Spracheingabe diktiert und von einer KI transkribiert. Sie wurde zu mehr als 50% im Original belassen, weshalb sie Fehler enthalten kann. Bitte bei der Bearbeitung auf Kontext/Rechtschreibung achten.]';
 
-  if (!inhalt || !inhalt.trim()) {
-    return res.status(400).json({ fehler: 'Die Nachricht darf nicht leer sein.' });
+/**
+ * Legt eine Nachricht an und stellt sie dem KI-Agenten zu. Genutzt vom Dashboard und vom MCP-Server.
+ * prioritaet: null = normale Nachricht, 'hoch' oder 'notfall' = Notfallbenachrichtigung.
+ * Liefert { erfolg, status, fehler, messageId, agentName } (status = HTTP-Statuscode bei Fehler).
+ */
+async function sendeNachrichtAnAgent(user, { inhalt, originalTranskript = null, pokeProfilId = null, prioritaet = null, audit = {} }) {
+  const istNotfall = prioritaet !== null && prioritaet !== undefined;
+  if (!inhalt || typeof inhalt !== 'string' || !inhalt.trim()) {
+    return { erfolg: false, status: 400, fehler: 'Die Nachricht darf nicht leer sein.' };
+  }
+  if (istNotfall && !['hoch', 'notfall'].includes(prioritaet)) {
+    return { erfolg: false, status: 400, fehler: 'Priorität muss "hoch" oder "notfall" sein.' };
+  }
+  const maxLaenge = istNotfall ? 2000 : 5000;
+  if (inhalt.length > maxLaenge) {
+    return { erfolg: false, status: 400, fehler: `Die Nachricht darf maximal ${maxLaenge} Zeichen lang sein.` };
   }
 
-  if (inhalt.length > 5000) {
-    return res.status(400).json({ fehler: 'Die Nachricht darf maximal 5000 Zeichen lang sein.' });
-  }
-
-  const pokeProfilId = req.body.pokeProfilId || null;
-  const pokeProfil = ladeNutzerPokeProfil(req.user.id, pokeProfilId);
+  const pokeProfil = ladeNutzerPokeProfil(user.id, pokeProfilId || null);
   if (pokeProfilId && !pokeProfil) {
-    return res.status(403).json({ fehler: 'Dieses Poke-Profil ist dir nicht zugewiesen.' });
+    return { erfolg: false, status: 403, fehler: 'Dieses Poke-Profil ist dir nicht zugewiesen.' };
   }
 
   // Token generieren und temporären Eintrag erstellen
   const replyToken = require('crypto').randomBytes(16).toString('hex');
-  const insertErgebnis = db.prepare(`
-    INSERT INTO messages (user_id, type, content, poke_payload, status, reply_token)
-    VALUES (?, 'free', ?, '', 'wird_gesendet', ?)
-  `).run(req.user.id, inhalt.trim(), replyToken);
+  const insertErgebnis = istNotfall
+    ? db.prepare(`
+        INSERT INTO messages (user_id, type, priority, content, poke_payload, status, reply_token)
+        VALUES (?, 'emergency', ?, ?, '', 'wird_gesendet', ?)
+      `).run(user.id, prioritaet, inhalt.trim(), replyToken)
+    : db.prepare(`
+        INSERT INTO messages (user_id, type, content, poke_payload, status, reply_token)
+        VALUES (?, 'free', ?, '', 'wird_gesendet', ?)
+      `).run(user.id, inhalt.trim(), replyToken);
 
   const messageId = insertErgebnis.lastInsertRowid;
-  logAudit(req.user.id, 'send_message', { message_id: messageId, type: 'free' });
+  if (istNotfall) logAudit(user.id, 'send_emergency', { message_id: messageId, priority: prioritaet, ...audit });
+  else logAudit(user.id, 'send_message', { message_id: messageId, type: 'free', ...audit });
 
   let pokeInhalt = inhalt.trim();
-  if (isMostlyOriginal(originalTranskript, pokeInhalt)) {
-    pokeInhalt += '\n\n[System-Hinweis: Diese Nachricht wurde per Spracheingabe diktiert und von einer KI transkribiert. Sie wurde zu mehr als 50% im Original belassen, weshalb sie Fehler enthalten kann. Bitte bei der Bearbeitung auf Kontext/Rechtschreibung achten.]';
-  }
+  if (isMostlyOriginal(originalTranskript, pokeInhalt)) pokeInhalt += DIKTAT_HINWEIS;
 
-  // Poke-Profil des Nutzers ermitteln (falls mehrere, wird poke_profile_id aus Body genutzt)
   // poke_profile_id in Nachricht speichern
   if (pokeProfil) {
     db.prepare('UPDATE messages SET poke_profile_id = ? WHERE id = ?').run(pokeProfil.id, messageId);
   }
 
   const agentName = pokeProfil?.name || 'KI-Agent';
-  const ergebnis = await sendeFreieNachricht(req.user, pokeInhalt, messageId, replyToken, pokeProfil);
+  const ergebnis = istNotfall
+    ? await sendeNotfallbenachrichtigung(user, pokeInhalt, prioritaet, messageId, replyToken, pokeProfil)
+    : await sendeFreieNachricht(user, pokeInhalt, messageId, replyToken, pokeProfil);
 
   // Status in Datenbank aktualisieren
   db.prepare(`
@@ -123,77 +135,34 @@ router.post('/senden', async (req, res) => {
   );
 
   if (!ergebnis.erfolg) {
-    return res.status(502).json({
-      fehler: `${agentName} konnte die Nachricht nicht empfangen. Bitte versuche es später erneut oder kontaktiere den Administrator.`,
-    });
+    return {
+      erfolg: false, status: 502, messageId, agentName,
+      fehler: istNotfall
+        ? `${agentName} konnte die Notfallbenachrichtigung nicht empfangen. Bitte versuche es später erneut oder kontaktiere den Administrator.`
+        : `${agentName} konnte die Nachricht nicht empfangen. Bitte versuche es später erneut oder kontaktiere den Administrator.`,
+    };
   }
+  return { erfolg: true, messageId, agentName };
+}
 
-  res.json({ nachricht: `Nachricht erfolgreich an ${agentName} gesendet.` });
+// POST /api/nachrichten/senden - Freie Nachricht an Poke senden
+router.post('/senden', async (req, res) => {
+  const { inhalt, originalTranskript } = req.body;
+  const ergebnis = await sendeNachrichtAnAgent(req.user, { inhalt, originalTranskript, pokeProfilId: req.body.pokeProfilId || null });
+  if (!ergebnis.erfolg) return res.status(ergebnis.status).json({ fehler: ergebnis.fehler });
+  res.json({ nachricht: `Nachricht erfolgreich an ${ergebnis.agentName} gesendet.` });
 });
 
 // POST /api/nachrichten/notfall - Notfallbenachrichtigung senden
 router.post('/notfall', async (req, res) => {
   const { inhalt, prioritaet, originalTranskript } = req.body;
-
-  if (!inhalt || !inhalt.trim()) {
-    return res.status(400).json({ fehler: 'Die Nachricht darf nicht leer sein.' });
-  }
-
   if (!['hoch', 'notfall'].includes(prioritaet)) {
+    if (!inhalt || !inhalt.trim()) return res.status(400).json({ fehler: 'Die Nachricht darf nicht leer sein.' });
     return res.status(400).json({ fehler: 'Priorität muss "hoch" oder "notfall" sein.' });
   }
-
-  if (inhalt.length > 2000) {
-    return res.status(400).json({ fehler: 'Die Nachricht darf maximal 2000 Zeichen lang sein.' });
-  }
-
-  const pokeProfilIdNotfall = req.body.pokeProfilId || null;
-  const pokeProfilNotfall = ladeNutzerPokeProfil(req.user.id, pokeProfilIdNotfall);
-  if (pokeProfilIdNotfall && !pokeProfilNotfall) {
-    return res.status(403).json({ fehler: 'Dieses Poke-Profil ist dir nicht zugewiesen.' });
-  }
-
-  const replyToken = require('crypto').randomBytes(16).toString('hex');
-  const insertErgebnis = db.prepare(`
-    INSERT INTO messages (user_id, type, priority, content, poke_payload, status, reply_token)
-    VALUES (?, 'emergency', ?, ?, '', 'wird_gesendet', ?)
-  `).run(req.user.id, prioritaet, inhalt.trim(), replyToken);
-
-  const messageId = insertErgebnis.lastInsertRowid;
-  logAudit(req.user.id, 'send_emergency', { message_id: messageId, priority: prioritaet });
-
-  let pokeInhalt = inhalt.trim();
-  if (isMostlyOriginal(originalTranskript, pokeInhalt)) {
-    pokeInhalt += '\n\n[System-Hinweis: Diese Nachricht wurde per Spracheingabe diktiert und von einer KI transkribiert. Sie wurde zu mehr als 50% im Original belassen, weshalb sie Fehler enthalten kann. Bitte bei der Bearbeitung auf Kontext/Rechtschreibung achten.]';
-  }
-
-  // Poke-Profil des Nutzers ermitteln
-  if (pokeProfilNotfall) {
-    db.prepare('UPDATE messages SET poke_profile_id = ? WHERE id = ?').run(pokeProfilNotfall.id, messageId);
-  }
-
-  const agentName = pokeProfilNotfall?.name || 'KI-Agent';
-  const ergebnis = await sendeNotfallbenachrichtigung(req.user, pokeInhalt, prioritaet, messageId, replyToken, pokeProfilNotfall);
-
-  // Status in Datenbank aktualisieren
-  db.prepare(`
-    UPDATE messages
-    SET poke_payload = ?, status = ?, error_message = ?
-    WHERE id = ?
-  `).run(
-    ergebnis.payload,
-    ergebnis.erfolg ? 'gesendet' : 'fehlgeschlagen',
-    ergebnis.fehler || null,
-    messageId
-  );
-
-  if (!ergebnis.erfolg) {
-    return res.status(502).json({
-      fehler: `${agentName} konnte die Notfallbenachrichtigung nicht empfangen. Bitte versuche es später erneut oder kontaktiere den Administrator.`,
-    });
-  }
-
-  res.json({ nachricht: `Notfallbenachrichtigung erfolgreich an ${agentName} gesendet.` });
+  const ergebnis = await sendeNachrichtAnAgent(req.user, { inhalt, originalTranskript, prioritaet, pokeProfilId: req.body.pokeProfilId || null });
+  if (!ergebnis.erfolg) return res.status(ergebnis.status).json({ fehler: ergebnis.fehler });
+  res.json({ nachricht: `Notfallbenachrichtigung erfolgreich an ${ergebnis.agentName} gesendet.` });
 });
 
 // GET /api/nachrichten/meine - Eigene gesendete Nachrichten
@@ -229,48 +198,57 @@ router.get('/meine', (req, res) => {
   })));
 });
 
-// POST /api/nachrichten/planen - Geplante Nachricht erstellen
-router.post('/planen', async (req, res) => {
-  const { inhalt, sendAt, prioritaet, pokeProfilId } = req.body;
-  if (!inhalt || !inhalt.trim()) return res.status(400).json({ fehler: 'Die Nachricht darf nicht leer sein.' });
-  if (!sendAt) return res.status(400).json({ fehler: 'Sendezeitpunkt (sendAt) ist erforderlich.' });
+/** Plant eine Nachricht. Liefert { erfolg, status, fehler, id, sendetAm }. */
+function planeNachricht(user, { inhalt, sendAt, prioritaet = null, pokeProfilId = null, audit = {} }) {
+  if (!inhalt || typeof inhalt !== 'string' || !inhalt.trim()) return { erfolg: false, status: 400, fehler: 'Die Nachricht darf nicht leer sein.' };
+  if (!sendAt) return { erfolg: false, status: 400, fehler: 'Sendezeitpunkt (sendAt) ist erforderlich.' };
 
-  const geplantProfil = ladeNutzerPokeProfil(req.user.id, pokeProfilId);
+  const geplantProfil = ladeNutzerPokeProfil(user.id, pokeProfilId);
   if (pokeProfilId && !geplantProfil) {
-    return res.status(403).json({ fehler: 'Dieses Poke-Profil ist dir nicht zugewiesen.' });
+    return { erfolg: false, status: 403, fehler: 'Dieses Poke-Profil ist dir nicht zugewiesen.' };
   }
 
   const sendeZeit = new Date(sendAt);
   if (isNaN(sendeZeit) || sendeZeit <= new Date()) {
-    return res.status(400).json({ fehler: 'Sendezeitpunkt muss in der Zukunft liegen.' });
+    return { erfolg: false, status: 400, fehler: 'Sendezeitpunkt muss in der Zukunft liegen.' };
   }
 
   const replyToken = require('crypto').randomBytes(16).toString('hex');
   const typ = prioritaet && ['hoch', 'notfall'].includes(prioritaet) ? 'emergency' : 'free';
-
   const sendeZeitDb = sendeZeit.toISOString().replace('T', ' ').substring(0, 19);
-
-  // Poke-Profil des Nutzers ermitteln (falls mehrere, wird pokeProfilId aus Body genutzt)
-  let dbPokeProfilId = null;
-  dbPokeProfilId = geplantProfil?.id || null;
+  const dbPokeProfilId = geplantProfil?.id || null;
 
   const insertErgebnis = db.prepare(`
     INSERT INTO messages (user_id, type, priority, content, poke_payload, status, reply_token, send_at, poke_profile_id)
     VALUES (?, ?, ?, ?, '', 'geplant', ?, ?, ?)
-  `).run(req.user.id, typ, prioritaet || null, inhalt.trim(), replyToken, sendeZeitDb, dbPokeProfilId);
+  `).run(user.id, typ, prioritaet || null, inhalt.trim(), replyToken, sendeZeitDb, dbPokeProfilId);
 
-  logAudit(req.user.id, 'schedule_message', { message_id: insertErgebnis.lastInsertRowid, send_at: sendeZeitDb });
+  logAudit(user.id, 'schedule_message', { message_id: insertErgebnis.lastInsertRowid, send_at: sendeZeitDb, ...audit });
+  return { erfolg: true, id: insertErgebnis.lastInsertRowid, sendetAm: sendeZeit.toISOString() };
+}
 
-  res.json({ nachricht: 'Nachricht geplant.', id: insertErgebnis.lastInsertRowid, sendetAm: sendeZeit.toISOString() });
+/** Bricht eine eigene geplante Nachricht ab. Liefert { erfolg, status, fehler }. */
+function brecheGeplanteNachrichtAb(user, id, audit = {}) {
+  const nachricht = db.prepare(`SELECT id, status FROM messages WHERE id = ? AND user_id = ?`).get(id, user.id);
+  if (!nachricht) return { erfolg: false, status: 404, fehler: 'Nachricht nicht gefunden.' };
+  if (nachricht.status !== 'geplant') return { erfolg: false, status: 400, fehler: 'Nur geplante Nachrichten können abgebrochen werden.' };
+  db.prepare('UPDATE messages SET status = ? WHERE id = ?').run('abgebrochen', nachricht.id);
+  logAudit(user.id, 'cancel_message', { message_id: id, ...audit });
+  return { erfolg: true };
+}
+
+// POST /api/nachrichten/planen - Geplante Nachricht erstellen
+router.post('/planen', async (req, res) => {
+  const { inhalt, sendAt, prioritaet, pokeProfilId } = req.body;
+  const ergebnis = planeNachricht(req.user, { inhalt, sendAt, prioritaet, pokeProfilId });
+  if (!ergebnis.erfolg) return res.status(ergebnis.status).json({ fehler: ergebnis.fehler });
+  res.json({ nachricht: 'Nachricht geplant.', id: ergebnis.id, sendetAm: ergebnis.sendetAm });
 });
 
 // DELETE /api/nachrichten/:id/abbrechen - Geplante Nachricht abbrechen
 router.delete('/:id/abbrechen', (req, res) => {
-  const nachricht = db.prepare(`SELECT id, status FROM messages WHERE id = ? AND user_id = ?`).get(req.params.id, req.user.id);
-  if (!nachricht) return res.status(404).json({ fehler: 'Nachricht nicht gefunden.' });
-  if (nachricht.status !== 'geplant') return res.status(400).json({ fehler: 'Nur geplante Nachrichten können abgebrochen werden.' });
-  db.prepare('UPDATE messages SET status = ? WHERE id = ?').run('abgebrochen', req.params.id);
-  logAudit(req.user.id, 'cancel_message', { message_id: req.params.id });
+  const ergebnis = brecheGeplanteNachrichtAb(req.user, req.params.id);
+  if (!ergebnis.erfolg) return res.status(ergebnis.status).json({ fehler: ergebnis.fehler });
   res.json({ nachricht: 'Geplante Nachricht wurde abgebrochen.' });
 });
 
@@ -485,4 +463,9 @@ router.post('/:id/antworten', async (req, res) => {
 });
 
 router.verarbeiteNutzerAntwort = verarbeiteNutzerAntwort;
+router.verarbeiteKlick = verarbeiteKlick;
+router.sendeNachrichtAnAgent = sendeNachrichtAnAgent;
+router.ladeNutzerPokeProfil = ladeNutzerPokeProfil;
+router.planeNachricht = planeNachricht;
+router.brecheGeplanteNachrichtAb = brecheGeplanteNachrichtAb;
 module.exports = router;

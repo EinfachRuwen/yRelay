@@ -226,6 +226,8 @@ router.post('/passwort-aendern', requireAuth, (req, res) => {
 
   const neuerHash = bcrypt.hashSync(neuesPasswort, 12);
   db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(neuerHash, req.user.id);
+  // Verbundene Apps (MCP/OAuth) müssen sich nach einer Passwortänderung neu anmelden
+  require('../services/oauth').widerrufeAlleVerbindungen(req.user.id);
 
   logAudit(req.user.id, 'password_changed', {});
 
@@ -281,6 +283,7 @@ router.post('/passwort-zuruecksetzen', (req, res) => {
 
   const hash = bcrypt.hashSync(passwort, 12);
   db.prepare('UPDATE users SET password_hash = ?, reset_token = NULL, reset_expires_at = NULL WHERE id = ?').run(hash, user.id);
+  require('../services/oauth').widerrufeAlleVerbindungen(user.id);
 
   logAudit(user.id, 'password_reset_completed', { email: user.email });
 

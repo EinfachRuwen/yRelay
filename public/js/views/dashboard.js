@@ -946,4 +946,58 @@ const DashboardView = {
       }
     });
   },
+  // Verbundene Apps (MCP mit OAuth): Übersicht und Trennen
+  async verbundeneAppsModal() {
+    const rechteText = { lesen: 'Lesen', senden: 'Senden', notfall: 'Notfall' };
+    UI.modalZeigen(`
+      ${UI.modalKopf('Verbundene Apps')}
+      <div class="modal-koerper" id="apps-koerper"><div class="lade-spinner"></div></div>
+    `);
+    const koerper = document.getElementById('apps-koerper');
+    const laden = async () => {
+      try {
+        const daten = await API.anfrage('GET', '/konto/verbundene-apps');
+        const liste = daten.apps.length
+          ? `<ul style="list-style:none;margin:0;padding:0">${daten.apps.map(a => `
+              <li style="display:flex;gap:12px;align-items:flex-start;padding:14px 0;border-top:1px solid var(--linie)">
+                <div style="flex:1;min-width:0">
+                  <strong>${UI.escapeHtml(a.name)}</strong>
+                  <div class="text-gedaempft" style="font-size:14px">Rechte: ${a.rechte.map(r => UI.escapeHtml(rechteText[r] || r)).join(', ')}</div>
+                  <div class="text-gedaempft" style="font-size:14px">Verbunden ${UI.escapeHtml(UI.datumFormatieren(a.verbundenAm))} · zuletzt genutzt ${UI.escapeHtml(a.zuletztGenutzt ? UI.datumFormatieren(a.zuletztGenutzt) : 'noch nie')}</div>
+                </div>
+                <button type="button" class="btn btn-sekundaer btn-klein" data-app-trennen="${Number(a.id)}">${UI.icon('getrennt')}Trennen</button>
+              </li>`).join('')}</ul>`
+          : `<p class="text-gedaempft">Noch keine App verbunden.</p>`;
+        koerper.innerHTML = `
+          <p>KI-Apps wie Claude, ChatGPT oder Hark können über diese Adresse mit deinem yRelay arbeiten. Die Anmeldung läuft mit deinem yRelay-Konto, du bestimmst dabei die Rechte.</p>
+          <div style="display:flex;gap:8px;margin:12px 0 18px">
+            <input class="formular-eingabe" type="text" id="apps-mcp-url" value="${UI.escapeHtml(daten.mcpUrl)}" readonly aria-label="MCP-Adresse" style="flex:1">
+            <button type="button" class="btn btn-sekundaer" id="apps-kopieren">${UI.icon('kopieren')}Kopieren</button>
+          </div>
+          ${liste}
+          <p class="formular-hilfe" style="margin-top:14px">Nach einer Passwortänderung werden alle Apps getrennt und müssen sich neu anmelden.</p>
+          <div class="modal-fuss"><button type="button" class="btn btn-ghost" onclick="UI.modalSchliessen()">Schließen</button></div>`;
+        document.getElementById('apps-kopieren')?.addEventListener('click', async () => {
+          const feld = document.getElementById('apps-mcp-url');
+          try { await navigator.clipboard.writeText(feld.value); UI.erfolg('Adresse kopiert.'); }
+          catch { feld.select(); }
+        });
+        koerper.querySelectorAll('[data-app-trennen]').forEach(btn => btn.addEventListener('click', async () => {
+          if (!confirm('Diese App trennen? Sie hat danach keinen Zugriff mehr.')) return;
+          UI.btnLaden(btn, true);
+          try {
+            const antwort = await API.anfrage('DELETE', `/konto/verbundene-apps/${btn.dataset.appTrennen}`);
+            UI.erfolg(antwort.nachricht);
+            await laden();
+          } catch (err) {
+            UI.fehler(err.message);
+            UI.btnLaden(btn, false);
+          }
+        }));
+      } catch (err) {
+        koerper.innerHTML = `<div class="info-box fehler">${UI.icon('fehler')}<span>${UI.escapeHtml(err.message)}</span></div>`;
+      }
+    };
+    await laden();
+  },
 };
