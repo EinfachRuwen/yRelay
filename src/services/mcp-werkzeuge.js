@@ -397,7 +397,7 @@ function erstelleMcpServer(ctx) {
   werkzeug('haltestellen_suchen', {
     titel: 'Haltestellen suchen',
     beschreibung: 'Sucht Haltestellen (VRR/EFA) nach Namen und liefert ihre IDs.',
-    schema: { suche: z.string().min(2).max(100).describe('Suchbegriff, z. B. "Bielefeld Hbf".') },
+    schema: { suche: z.string().min(2).max(100).describe('Suchbegriff, z. B. "Dortmund Hbf".') },
     hinweise: nurLesenExtern,
   }, ({ suche }) => agentenDaten.haltestellen(suche));
 
