@@ -172,6 +172,7 @@ const UI = {
               <div class="menue-kopf"><strong>${this.escapeHtml(name)}</strong><span>${nutzer.rolle === 'admin' ? 'Verwaltung' : 'Eingeladen'}${nutzer.email ? ' · ' + this.escapeHtml(nutzer.email) : ''}</span></div>
               <button role="menuitem" data-menue="profil">${this.icon('nutzer')} Profil und Benachrichtigungen</button>
               <button role="menuitem" data-menue="passwort">${this.icon('schloss')} Passwort ändern</button>
+              <button role="menuitem" data-menue="apps">${this.icon('verbunden')} Verbundene Apps</button>
               <button role="menuitem" data-menue="thema">${this.icon('mond')} <span id="thema-text">Dunkles Design</span></button>
               <button role="menuitem" data-menue="abmelden">${this.icon('abmelden')} Abmelden</button>
               ${this.rechtsMenueHtml()}
@@ -213,6 +214,7 @@ const UI = {
       if (aktion === 'abmelden') App.abmelden();
       if (aktion === 'profil') DashboardView.profilModal(nutzer);
       if (aktion === 'passwort') DashboardView.passwortAendernModal();
+      if (aktion === 'apps') DashboardView.verbundeneAppsModal();
     });
 
     // Spiele-Bereich nur zeigen, wenn mindestens ein Spiel freigegeben ist

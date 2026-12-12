@@ -271,6 +271,7 @@ router.post('/nutzer/:id/einladung-neu', async (req, res) => {
   db.prepare(`
     UPDATE users SET invite_token = ?, invite_expires_at = ?, password_hash = NULL WHERE id = ?
   `).run(neuerToken, ablaufDatum, id);
+  require('../services/oauth').widerrufeAlleVerbindungen(id);
 
   logAudit(req.user.id, 'admin_resend_invite', { target_user_id: id, username: user.username });
 

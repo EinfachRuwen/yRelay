@@ -6,14 +6,18 @@ const { isValidNtfyTopic, NTFY_TOPIC_MAX_LENGTH } = require('../services/ntfy');
 const { bereinigeHarkUrl, sendeHark } = require('../services/hark');
 const { createToken } = require('../middleware/auth');
 const { requireAuth } = require('../middleware/auth');
+const loginSchutz = require('../services/login-schutz');
 
 const router = express.Router();
 
 // POST /api/auth/login - Anmeldung
 router.post('/login', (req, res) => {
-  const { benutzername, passwort } = req.body;
+  const benutzername = typeof req.body?.benutzername === 'string' ? req.body.benutzername.trim().slice(0, 200) : '';
+  const passwort = typeof req.body?.passwort === 'string' ? req.body.passwort : '';
 
   if (!benutzername || !passwort) {
+    const warten = loginSchutz.loginWartezeit(req, null);
+    if (warten) return loginSchutz.sendeSperre(res, warten);
     return res.status(400).json({ fehler: 'Benutzername und Passwort sind erforderlich.' });
   }
 
@@ -22,14 +26,19 @@ router.post('/login', (req, res) => {
     SELECT * FROM users WHERE (username = ? OR email = ?) AND is_active = 1
   `).get(benutzername, benutzername);
 
-  if (!user || !user.password_hash) {
-    return res.status(401).json({ fehler: 'Ungültige Anmeldedaten.' });
-  }
+  // Gemeinsame Sperre mit der Anmeldeseite für verbundene Apps (/oauth/authorize)
+  const kontoSchluessel = loginSchutz.kontoSchluessel(benutzername, user);
+  const warten = loginSchutz.loginWartezeit(req, kontoSchluessel);
+  if (warten) return loginSchutz.sendeSperre(res, warten);
 
-  const passwortKorrekt = bcrypt.compareSync(passwort, user.password_hash);
-  if (!passwortKorrekt) {
+  // Gleiche Antwort und vergleichbare Laufzeit für unbekannte Konten und falsche Passwörter
+  if (!loginSchutz.passwortPasst(user, passwort)) {
+    const jetztGesperrt = loginSchutz.meldeLoginFehler(req, kontoSchluessel);
+    logAudit(user?.id || null, 'login_fehlgeschlagen', {});
+    if (jetztGesperrt) return loginSchutz.sendeSperre(res, jetztGesperrt);
     return res.status(401).json({ fehler: 'Ungültige Anmeldedaten.' });
   }
+  loginSchutz.meldeLoginErfolg(kontoSchluessel);
 
   // Letzten Login aktualisieren
   db.prepare('UPDATE users SET last_login = CURRENT_TIMESTAMP WHERE id = ?').run(user.id);
@@ -55,7 +64,7 @@ router.post('/login', (req, res) => {
 router.post('/einladung-annehmen', (req, res) => {
   const { token, passwort } = req.body;
 
-  if (!token || !passwort) {
+  if (typeof token !== 'string' || typeof passwort !== 'string' || !token || !passwort) {
     return res.status(400).json({ fehler: 'Token und Passwort sind erforderlich.' });
   }
 
@@ -63,11 +72,15 @@ router.post('/einladung-annehmen', (req, res) => {
     return res.status(400).json({ fehler: 'Das Passwort muss mindestens 8 Zeichen lang sein.' });
   }
 
+  const linkWarten = loginSchutz.linkWartezeit(req);
+  if (linkWarten) return loginSchutz.sendeSperre(res, linkWarten, 'Zu viele ungültige Links.');
+
   const user = db.prepare(`
     SELECT * FROM users WHERE invite_token = ? AND is_active = 1
   `).get(token);
 
   if (!user) {
+    loginSchutz.meldeLinkFehler(req);
     return res.status(400).json({ fehler: 'Ungültiger oder bereits verwendeter Einladungstoken.' });
   }
 
@@ -81,6 +94,7 @@ router.post('/einladung-annehmen', (req, res) => {
     UPDATE users SET password_hash = ?, invite_token = NULL, invite_expires_at = NULL
     WHERE id = ?
   `).run(passwortHash, user.id);
+  loginSchutz.meldeLoginErfolg(loginSchutz.kontoSchluessel(null, user));
 
   // Admin-Benachrichtigung: Alle Admins laden und informieren
   const { sendePushUndMail } = require('../services/notify');
@@ -218,14 +232,23 @@ router.post('/passwort-aendern', requireAuth, (req, res) => {
   }
 
   const user = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
-  const korrekt = bcrypt.compareSync(altesPasswort, user.password_hash);
+  // Fehlversuche zählen auf dieselbe Kontosperre wie das Login (sonst ließe sich mit einem Token das Passwort erraten)
+  const kontoSchluessel = loginSchutz.kontoSchluessel(null, user);
+  const warten = loginSchutz.loginWartezeit(req, kontoSchluessel);
+  if (warten) return loginSchutz.sendeSperre(res, warten);
 
-  if (!korrekt) {
-    return res.status(401).json({ fehler: 'Das alte Passwort ist falsch.' });
+  if (!loginSchutz.passwortPasst(user, altesPasswort)) {
+    const jetztGesperrt = loginSchutz.meldeLoginFehler(req, kontoSchluessel);
+    if (jetztGesperrt) return loginSchutz.sendeSperre(res, jetztGesperrt);
+    // 400 statt 401: 401 meldet das Frontend sonst ab
+    return res.status(400).json({ fehler: 'Das alte Passwort ist falsch.' });
   }
+  loginSchutz.meldeLoginErfolg(kontoSchluessel);
 
   const neuerHash = bcrypt.hashSync(neuesPasswort, 12);
   db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(neuerHash, req.user.id);
+  // Verbundene Apps (MCP/OAuth) müssen sich nach einer Passwortänderung neu anmelden
+  require('../services/oauth').widerrufeAlleVerbindungen(req.user.id);
 
   logAudit(req.user.id, 'password_changed', {});
 
@@ -233,29 +256,34 @@ router.post('/passwort-aendern', requireAuth, (req, res) => {
 });
 
 // POST /api/auth/passwort-vergessen - Reset-E-Mail anfordern
-router.post('/passwort-vergessen', async (req, res) => {
-  const { email } = req.body;
-  
+router.post('/passwort-vergessen', (req, res) => {
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().slice(0, 320) : '';
+  const antwort = { nachricht: 'Falls diese E-Mail existiert, wurde ein Reset-Link gesendet.' };
+
   if (!email) {
     return res.status(400).json({ fehler: 'E-Mail ist erforderlich.' });
   }
 
-  const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
-  if (!user) {
-    // Generische Antwort aus Sicherheitsgründen
-    return res.json({ nachricht: 'Falls diese E-Mail existiert, wurde ein Reset-Link gesendet.' });
+  // Begrenzt pro IP und pro Adresse, unabhängig davon, ob es das Konto gibt (keine Enumeration, kein Mail-Bombing)
+  const warten = loginSchutz.pruefeResetAnfrage(req, email);
+  if (warten) return loginSchutz.sendeSperre(res, warten, 'Zu viele Anfragen.');
+
+  const user = db.prepare('SELECT * FROM users WHERE email = ? AND is_active = 1').get(email);
+  if (user) {
+    const { v4: uuidv4 } = require('uuid');
+    const resetToken = uuidv4();
+    const ablaufDatum = new Date(Date.now() + 1 * 60 * 60 * 1000).toISOString(); // 1 Stunde
+
+    db.prepare('UPDATE users SET reset_token = ?, reset_expires_at = ? WHERE id = ?').run(resetToken, ablaufDatum, user.id);
+
+    // Versand nicht abwarten: gleiche Antwortzeit für bekannte und unbekannte Adressen
+    const { sendePasswortResetMail } = require('../services/email');
+    Promise.resolve()
+      .then(() => sendePasswortResetMail(user.email, user.username, resetToken))
+      .catch(err => console.error('[yRelay] Reset-Mail fehlgeschlagen:', err.message));
   }
 
-  const { v4: uuidv4 } = require('uuid');
-  const resetToken = uuidv4();
-  const ablaufDatum = new Date(Date.now() + 1 * 60 * 60 * 1000).toISOString(); // 1 Stunde
-
-  db.prepare('UPDATE users SET reset_token = ?, reset_expires_at = ? WHERE id = ?').run(resetToken, ablaufDatum, user.id);
-
-  const { sendePasswortResetMail } = require('../services/email');
-  await sendePasswortResetMail(user.email, user.username, resetToken);
-
-  res.json({ nachricht: 'Falls diese E-Mail existiert, wurde ein Reset-Link gesendet.' });
+  res.json(antwort);
 });
 
 // POST /api/auth/passwort-zuruecksetzen - Neues Passwort setzen
@@ -270,8 +298,16 @@ router.post('/passwort-zuruecksetzen', (req, res) => {
     return res.status(400).json({ fehler: 'Das Passwort muss mindestens 8 Zeichen lang sein.' });
   }
 
+  if (typeof token !== 'string' || typeof passwort !== 'string') {
+    return res.status(400).json({ fehler: 'Token und Passwort sind erforderlich.' });
+  }
+
+  const linkWarten = loginSchutz.linkWartezeit(req);
+  if (linkWarten) return loginSchutz.sendeSperre(res, linkWarten, 'Zu viele ungültige Links.');
+
   const user = db.prepare('SELECT * FROM users WHERE reset_token = ?').get(token);
   if (!user) {
+    loginSchutz.meldeLinkFehler(req);
     return res.status(400).json({ fehler: 'Dieser Link ist ungültig oder wurde bereits verwendet.' });
   }
 
@@ -281,6 +317,8 @@ router.post('/passwort-zuruecksetzen', (req, res) => {
 
   const hash = bcrypt.hashSync(passwort, 12);
   db.prepare('UPDATE users SET password_hash = ?, reset_token = NULL, reset_expires_at = NULL WHERE id = ?').run(hash, user.id);
+  require('../services/oauth').widerrufeAlleVerbindungen(user.id);
+  loginSchutz.meldeLoginErfolg(loginSchutz.kontoSchluessel(null, user));
 
   logAudit(user.id, 'password_reset_completed', { email: user.email });
 

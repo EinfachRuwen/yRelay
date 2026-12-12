@@ -10,6 +10,12 @@ const { starteReminderService } = require('./services/reminder');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+// Client-IP hinter Reverse Proxy: Standard ist eine Automatik (siehe src/services/login-schutz.js),
+// auch hinter Cloudflare Tunnel; TRUST_PROXY überschreibt sie optional (z. B. "1" oder "false").
+const loginSchutz = require('./services/login-schutz');
+const trustProxy = loginSchutz.expressTrustProxy();
+if (trustProxy !== null) app.set('trust proxy', trustProxy);
+
 // ─── Middleware ──────────────────────────────────────────────────────────────
 
 app.use(cors());
@@ -65,12 +71,19 @@ app.use(express.json({
 }));
 app.use((err, req, res, next) => {
   if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
-    console.warn(`[yRelay] Ungültiges JSON empfangen (von ${req.ip})`);
+    console.warn(`[yRelay] Ungültiges JSON empfangen (von ${loginSchutz.clientIp(req)})`);
     return res.status(400).json({ fehler: 'Ungültiges JSON-Format.' });
   }
   next(err);
 });
 app.use(express.urlencoded({ extended: true }));
+
+// ─── MCP-Server mit OAuth 2.1 (verbundene Apps wie Claude, ChatGPT, Hark) ────
+// Discovery unter /.well-known/…, Anmeldung unter /oauth/…, MCP unter /mcp (gleicher Port).
+const oauthRouter = require('./routes/oauth');
+app.use(oauthRouter);
+app.use('/api/konto', oauthRouter.konto);
+app.use('/mcp', cors({ exposedHeaders: ['WWW-Authenticate', 'Mcp-Session-Id', 'Mcp-Protocol-Version'] }), require('./routes/mcp'));
 
 // Statische Dateien (Frontend)
 // index: false, damit wir index.html unten manuell mit Cache-Buster ausliefern können
@@ -83,6 +96,9 @@ app.use('/vendor/quill', express.static(path.join(vendorPaket('quill'), 'dist'),
 app.get('/vendor/quill/LICENSE', (req, res) => res.type('text/plain').sendFile(path.join(vendorPaket('quill'), 'LICENSE')));
 app.use('/vendor/canvas-confetti', express.static(path.join(vendorPaket('canvas-confetti'), 'dist'), { index: false }));
 app.get('/vendor/canvas-confetti/LICENSE', (req, res) => res.type('text/plain').sendFile(path.join(vendorPaket('canvas-confetti'), 'LICENSE')));
+
+// Unbekannte /.well-known-Pfade nicht mit der SPA beantworten (OAuth-Clients erwarten 404 statt HTML)
+app.use('/.well-known', (req, res) => res.status(404).json({ fehler: 'Nicht gefunden.' }));
 
 // ─── API-Routes ──────────────────────────────────────────────────────────────
 

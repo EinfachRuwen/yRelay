@@ -79,6 +79,31 @@ const LoginView = {
     `;
   },
 
+  // Nach zu vielen Fehlversuchen: Anmelde-Knopf bis zum Ablauf der Sperre mit Restzeit deaktivieren
+  sperreAnzeigen(btn, sekunden) {
+    if (!btn) return;
+    clearInterval(LoginView._sperrTimer);
+    const original = btn.dataset.sperrText || btn.textContent.trim();
+    btn.dataset.sperrText = original;
+    const ende = Date.now() + sekunden * 1000;
+    const takt = () => {
+      const rest = Math.ceil((ende - Date.now()) / 1000);
+      if (rest <= 0 || !document.body.contains(btn)) {
+        clearInterval(LoginView._sperrTimer);
+        btn.disabled = false;
+        btn.textContent = original;
+        delete btn.dataset.sperrText;
+        return;
+      }
+      btn.disabled = true;
+      const min = Math.floor(rest / 60);
+      const sek = String(rest % 60).padStart(2, '0');
+      btn.textContent = `Wieder möglich in ${min}:${sek}`;
+    };
+    takt();
+    LoginView._sperrTimer = setInterval(takt, 1000);
+  },
+
   initialisieren() {
     const formular = document.getElementById('login-formular');
     const btn = document.getElementById('login-btn');
@@ -107,9 +132,11 @@ const LoginView = {
         fehlerText.textContent = err.message;
         fehlerBox.classList.remove('versteckt');
         document.getElementById('login-passwort').value = '';
-      } finally {
         UI.btnLaden(btn, false);
+        if (err.status === 429 && err.wartezeit) LoginView.sperreAnzeigen(btn, err.wartezeit);
+        return;
       }
+      UI.btnLaden(btn, false);
     });
 
     // Autofokus
