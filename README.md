@@ -73,7 +73,9 @@ yRelay ist speziell für Cosmos Cloud optimiert - kein Port-Expose notwendig. La
 
 Cosmos Cloud routet den Traffic automatisch über sein internes Proxy-System.
 
-Für die Sperre gegen Fehlversuche ermittelt yRelay die echte Client-IP ohne weitere Einstellung: Kommt eine Anfrage aus einem privaten Netz (Cosmos, Docker, Traefik), zählt der letzte Eintrag in `X-Forwarded-For`, den der Proxy selbst anhängt; von öffentlichen Adressen wird der Header ignoriert. Wer den Container ohne Proxy direkt per Port-Freigabe erreichbar macht, setzt `TRUST_PROXY=false`. Steht vor Cosmos noch ein weiterer Proxy oder ein CDN (z. B. Cloudflare), passt `TRUST_PROXY` die Anzahl der vertrauenswürdigen Proxys an (z. B. `2`).
+Für die Sperren gegen Fehlversuche und die Limits der App-Anmeldung ermittelt yRelay die echte Client-IP ohne weitere Einstellung: Kommt eine Anfrage aus einem privaten Netz (Cosmos, Docker, Traefik, cloudflared), liest yRelay `X-Forwarded-For` von rechts, überspringt private Proxy-Hops und nimmt die erste öffentliche Adresse. Einträge links davon hat der Client selbst mitgeschickt und zählen nicht. Von öffentlichen Adressen werden alle Header ignoriert. Wer den Container ohne Proxy direkt per Port-Freigabe erreichbar macht, setzt `TRUST_PROXY=false`.
+
+**Cloudflare Tunnel (cloudflared) vor Cosmos:** funktioniert ohne Einstellung. Die Kette Client, Cloudflare, cloudflared (privates Netz), Cosmos-Proxy, App wird erkannt: yRelay nutzt `CF-Connecting-IP`, wenn der Wert eine gültige öffentliche IP ist und zur `X-Forwarded-For`-Kette passt. Widerspricht er der Kette (z. B. eine Anfrage direkt an Cosmos vorbei an Cloudflare mit gefälschtem Header), gilt die Kette. So zählt nicht jeder Nutzer als die Adresse von cloudflared, und ein Angreifer sperrt mit Fehlversuchen nicht alle anderen aus. Läuft Cloudflare ohne Tunnel als normaler Proxy direkt vor einer öffentlich erreichbaren App, sieht yRelay Cloudflare-Adressen als Gegenstelle; dann `TRUST_PROXY` passend setzen (z. B. die Cloudflare-IP-Bereiche als Liste).
 
 ---
 
@@ -96,7 +98,7 @@ Für die Sperre gegen Fehlversuche ermittelt yRelay die echte Client-IP ohne wei
 | `APP_URL` | Öffentliche URL für Einladungslinks, zugleich Adresse des MCP-Servers (`<APP_URL>/mcp`) und OAuth-Issuer | `http://localhost:3000` |
 | `OWNER_NAME` | Name des Empfängers, erscheint in der Oberfläche („Nachricht an …“). Auch im Admin-Panel unter Einstellungen änderbar | Name des Admin-Kontos |
 | `PORT` | Interner App-Port | `3000` |
-| `TRUST_PROXY` | Optional. Wie `X-Forwarded-For` für die Client-IP gilt: leer = Automatik (letzter Eintrag nur hinter einem Proxy im privaten Netz), `false` = nie, sonst Express-Wert für `trust proxy` (z. B. `1`, `2` oder eine IP-Liste) | Automatik |
+| `TRUST_PROXY` | Optional. Wie Proxy-Header für die Client-IP gelten: leer = Automatik (nur hinter einem Proxy im privaten Netz: erste öffentliche Adresse in `X-Forwarded-For` von rechts, `CF-Connecting-IP` wenn passend, auch für Cloudflare Tunnel), `false` = nie, sonst Express-Wert für `trust proxy` (z. B. `1`, `2` oder eine IP-Liste) | Automatik |
 
 ---
 

@@ -115,6 +115,83 @@ test('Client-IP: X-Forwarded-For nur vom Proxy im privaten Netz, letzter Eintrag
   }
 });
 
+// ─── Cloudflare Tunnel ──────────────────────────────────────────────────────
+// Kette: Client -> Cloudflare -> cloudflared (privates Netz) -> Cosmos-Proxy -> App.
+// Cloudflare hängt die echte Client-IP an X-Forwarded-For an und setzt CF-Connecting-IP; Cosmos hängt die
+// private Adresse von cloudflared an. Die App sieht als Gegenstelle den Cosmos-Proxy (privat).
+const COSMOS = '::ffff:172.18.0.3';
+const CLOUDFLARED = '172.18.0.7';
+const anfrage = (remote, headers = {}) => {
+  const klein = Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]));
+  return { ip: remote, socket: { remoteAddress: remote }, headers: klein, get: h => klein[h.toLowerCase()] };
+};
+const tunnel = (client, { xffVomClient, cfVomClient } = {}) => anfrage(COSMOS, {
+  // Cloudflare überschreibt CF-Connecting-IP am Rand immer, ein mitgeschickter Wert kommt nicht an
+  'CF-Connecting-IP': client,
+  'X-Forwarded-For': [xffVomClient, client, CLOUDFLARED].filter(Boolean).join(', '),
+  ...(cfVomClient ? { 'CF-Connecting-IP': cfVomClient } : {}),
+});
+
+test('Cloudflare Tunnel: echte Client-IP statt der Adresse von cloudflared', () => {
+  assert.equal(loginSchutz.clientIp(tunnel('198.51.100.21')), '198.51.100.21');
+  assert.equal(loginSchutz.clientIp(tunnel('198.51.100.22')), '198.51.100.22');
+  assert.notEqual(loginSchutz.ipSchluessel(tunnel('198.51.100.21')), loginSchutz.ipSchluessel(tunnel('198.51.100.22')));
+  // IPv6-Client über den Tunnel, gleiche Adresse in anderer Schreibweise in CF-Connecting-IP
+  const v6 = anfrage(COSMOS, { 'CF-Connecting-IP': '2001:DB8:0:0:0:0:0:5', 'X-Forwarded-For': `2001:db8::5, ${CLOUDFLARED}` });
+  assert.equal(loginSchutz.clientIp(v6), '2001:db8:0:0:0:0:0:5');
+  // Nur CF-Connecting-IP, kein X-Forwarded-For (z. B. cloudflared direkt vor der App)
+  assert.equal(loginSchutz.clientIp(anfrage(CLOUDFLARED, { 'CF-Connecting-IP': '198.51.100.23' })), '198.51.100.23');
+  // Mehrere private Hops (cloudflared auf dem Host, Docker-Gateway, Cosmos) werden alle übersprungen
+  assert.equal(loginSchutz.clientIp(anfrage('127.0.0.1', { 'X-Forwarded-For': '198.51.100.24, 127.0.0.1, 10.0.0.2, 100.64.1.1, fd00::1' })), '198.51.100.24');
+});
+
+test('Cloudflare Tunnel: gefälschte Header ändern die Client-IP nicht', () => {
+  // Client schickt selbst X-Forwarded-For mit: steht links vom echten Eintrag und wird ignoriert
+  assert.equal(loginSchutz.clientIp(tunnel('198.51.100.31', { xffVomClient: '1.2.3.4' })), '198.51.100.31');
+  assert.equal(loginSchutz.clientIp(tunnel('198.51.100.31', { xffVomClient: '10.0.0.9, 8.8.8.8' })), '198.51.100.31');
+  // Anfrage an Cosmos vorbei an Cloudflare mit gefälschtem CF-Connecting-IP: Cosmos hängt die echte Adresse an,
+  // der Header widerspricht der Kette und wird verworfen
+  const direktAnCosmos = anfrage(COSMOS, { 'CF-Connecting-IP': '9.9.9.9', 'X-Forwarded-For': '9.9.9.9, 198.51.100.32' });
+  assert.equal(loginSchutz.clientIp(direktAnCosmos), '198.51.100.32');
+  // Ungültige oder private Werte in CF-Connecting-IP werden nicht genommen
+  assert.equal(loginSchutz.clientIp(anfrage(COSMOS, { 'CF-Connecting-IP': 'unsinn', 'X-Forwarded-For': `198.51.100.33, ${CLOUDFLARED}` })), '198.51.100.33');
+  assert.equal(loginSchutz.clientIp(anfrage(COSMOS, { 'CF-Connecting-IP': '1.1.1.1, 2.2.2.2', 'X-Forwarded-For': `198.51.100.34, ${CLOUDFLARED}` })), '198.51.100.34');
+  assert.equal(loginSchutz.clientIp(anfrage(COSMOS, { 'CF-Connecting-IP': '10.1.2.3', 'X-Forwarded-For': CLOUDFLARED })), CLOUDFLARED);
+  // Öffentliche Direktverbindung: alle Header ignoriert
+  assert.equal(loginSchutz.clientIp(anfrage('198.51.100.35', { 'CF-Connecting-IP': '9.9.9.9', 'X-Forwarded-For': '9.9.9.9' })), '198.51.100.35');
+  // Ohne öffentlichen Eintrag zählt der vom direkten Proxy angehängte letzte Eintrag
+  assert.equal(loginSchutz.clientIp(anfrage(COSMOS, { 'X-Forwarded-For': '10.9.9.9, 192.168.1.20' })), '192.168.1.20');
+  // TRUST_PROXY bleibt Überschreibung: "false" ignoriert auch CF-Connecting-IP
+  process.env.TRUST_PROXY = 'false';
+  try {
+    assert.equal(loginSchutz.clientIp(tunnel('198.51.100.36')), '172.18.0.3');
+  } finally {
+    delete process.env.TRUST_PROXY;
+  }
+});
+
+test('Cloudflare Tunnel: Fehlversuche eines Clients sperren die anderen nicht aus', async () => {
+  neuerNutzer('tunnel-a');
+  neuerNutzer('tunnel-b');
+  const angreifer = '198.51.100.41';
+  const viaTunnel = (benutzername, passwort, client, extra = {}) => fetch(`${basis}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': client, 'X-Forwarded-For': `${extra.xff ? extra.xff + ', ' : ''}${client}, ${CLOUDFLARED}` },
+    body: JSON.stringify({ benutzername, passwort }),
+  });
+  // Angreifer probiert verschiedene Konten durch, mit wechselndem gefälschtem X-Forwarded-For
+  for (let i = 0; i < loginSchutz.GRENZEN.loginProIp; i++) {
+    const r = await viaTunnel(`niemand${i}`, 'falsch', angreifer, { xff: `203.0.113.${200 + i}` });
+    // Der Versuch, der die Grenze erreicht, antwortet schon mit 429
+    assert.equal(r.status, i < loginSchutz.GRENZEN.loginProIp - 1 ? 401 : 429);
+  }
+  // Angreifer ist über seine echte IP gesperrt, egal was er mitschickt
+  assert.equal((await viaTunnel('tunnel-a', PASSWORT, angreifer, { xff: '203.0.113.250' })).status, 429);
+  // Andere Nutzer über denselben Tunnel melden sich weiter an
+  assert.equal((await viaTunnel('tunnel-a', PASSWORT, '198.51.100.42')).status, 200);
+  assert.equal((await viaTunnel('tunnel-b', PASSWORT, '198.51.100.43')).status, 200);
+});
+
 // ─── Login ──────────────────────────────────────────────────────────────────
 
 test('Login: gleiche Antwort für unbekannte Nutzer und falsches Passwort', async () => {

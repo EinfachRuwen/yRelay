@@ -41,16 +41,48 @@ function normalisiereIp(wert) {
   return net.isIP(ip) ? ip.toLowerCase() : '';
 }
 
-function istPrivat(ip) {
-  if (net.isIPv4(ip)) return /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.)/.test(ip);
-  return ip === '::1' || /^f[cd][0-9a-f]{2}:/i.test(ip) || /^fe[89ab][0-9a-f]:/i.test(ip);
+/** IPv6 voll ausgeschrieben (8 Blöcke), damit gleiche Adressen in unterschiedlicher Schreibweise vergleichbar sind. */
+function ipv6Bloecke(ip) {
+  const [vorne, hinten = ''] = ip.split('::');
+  const a = vorne ? vorne.split(':') : [];
+  const b = hinten ? hinten.split(':') : [];
+  const voll = ip.includes('::') ? [...a, ...Array(8 - a.length - b.length).fill('0'), ...b] : a;
+  return voll.map(t => parseInt(t || '0', 16));
+}
+
+/** Gleiche Adresse? (IPv6 unabhängig von der Schreibweise) */
+function gleicheIp(a, b) {
+  if (!a || !b) return false;
+  if (net.isIPv6(a) && net.isIPv6(b)) return ipv6Bloecke(a).join(':') === ipv6Bloecke(b).join(':');
+  return a === b;
 }
 
 /**
- * Wie X-Forwarded-For behandelt wird, über die optionale Variable TRUST_PROXY:
- *   - nicht gesetzt (Standard): Kommt die Verbindung aus einem privaten Netz (z. B. Cosmos, Docker, Traefik),
- *     zählt der letzte Eintrag in X-Forwarded-For. Den hängt der Proxy selbst an, der Client kann ihn nicht fälschen.
- *     Kommt die Verbindung von einer öffentlichen Adresse, wird der Header ignoriert.
+ * Private oder interne Adresse, also ein Proxy-Hop und kein echter Client:
+ * Loopback, RFC 1918, Link-Local, Carrier-Grade-NAT (100.64.0.0/10, z. B. Tailscale), 0.0.0.0/8,
+ * IPv6 Loopback, Unique Local (fc00::/7) und Link-Local (fe80::/10).
+ */
+function istPrivat(ip) {
+  if (net.isIPv4(ip)) return /^(127\.|10\.|0\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(ip);
+  if (!net.isIPv6(ip)) return false;
+  return ip === '::1' || ip === '::' || /^f[cd][0-9a-f]{0,2}:/i.test(ip) || /^fe[89ab][0-9a-f]?:/i.test(ip);
+}
+
+/**
+ * Wie die Client-IP ermittelt wird, über die optionale Variable TRUST_PROXY:
+ *   - nicht gesetzt (Standard, Automatik):
+ *       Kommt die Verbindung von einer öffentlichen Adresse, ist das die Client-IP; alle Header werden ignoriert
+ *       (App direkt erreichbar, Header könnten vom Angreifer stammen).
+ *       Kommt die Verbindung aus einem privaten Netz (Cosmos, Docker, Traefik, cloudflared), steht ein Proxy davor:
+ *         1. X-Forwarded-For wird von rechts gelesen. Private Einträge sind Proxy-Hops (z. B. cloudflared im
+ *            privaten Netz) und werden übersprungen. Der erste öffentliche Eintrag ist der Client. Einträge links
+ *            davon hat der Client selbst mitgeschickt und sind wertlos.
+ *         2. CF-Connecting-IP (Cloudflare, auch über Cloudflare Tunnel) wird genutzt, wenn er eine gültige IP enthält
+ *            und zur Kette passt, also gleich dem Ergebnis aus 1. ist oder die Kette keine öffentliche Adresse
+ *            enthält. Widerspricht er der Kette, kam die Anfrage nicht über Cloudflare (z. B. direkt an den Proxy)
+ *            und der Header ist gefälscht; dann gilt die Kette.
+ *         3. Ohne öffentlichen Eintrag gilt der letzte Eintrag in X-Forwarded-For (vom direkten Proxy angehängt),
+ *            sonst die Gegenstelle selbst.
  *   - "false"/"0"/"off": Header nie beachten (App direkt erreichbar, ohne Proxy).
  *   - sonst: Wert geht an Express ("trust proxy", z. B. "1", "loopback, uniquelocal" oder eine IP-Liste),
  *     dann gilt req.ip.
@@ -71,23 +103,41 @@ function expressTrustProxy() {
   return wert;
 }
 
+function header(req, name) {
+  const wert = typeof req.get === 'function' ? req.get(name) : req.headers?.[name];
+  return Array.isArray(wert) ? wert.join(',') : String(wert || '');
+}
+
+/** X-Forwarded-For von rechts: erster öffentlicher Eintrag, bei unbrauchbarem Eintrag Abbruch. */
+function ausForwardedFor(eintraege) {
+  for (let i = eintraege.length - 1; i >= 0; i--) {
+    const ip = normalisiereIp(eintraege[i]);
+    if (!ip) return '';             // Unsinn vor dem ersten öffentlichen Hop: nicht weiterlesen
+    if (!istPrivat(ip)) return ip;  // erster öffentlicher Hop von rechts = Client
+  }
+  return '';
+}
+
 function clientIp(req) {
   const direkt = normalisiereIp(req.socket?.remoteAddress || req.ip);
   const modus = proxyModus();
   if (modus === 'express') return normalisiereIp(req.ip) || direkt;
   if (modus === 'aus' || !istPrivat(direkt)) return direkt;
-  const eintraege = String(req.get?.('x-forwarded-for') || '').split(',').map(t => t.trim()).filter(Boolean);
-  const letzter = normalisiereIp(eintraege[eintraege.length - 1]);
-  return letzter || direkt;
+
+  const eintraege = header(req, 'x-forwarded-for').split(',').map(t => t.trim()).filter(Boolean);
+  const ausKette = ausForwardedFor(eintraege);
+
+  const cf = header(req, 'cf-connecting-ip').trim();
+  const cfIp = cf.includes(',') ? '' : normalisiereIp(cf);
+  if (cfIp && !istPrivat(cfIp) && (!ausKette || gleicheIp(cfIp, ausKette))) return cfIp;
+
+  if (ausKette) return ausKette;
+  return normalisiereIp(eintraege[eintraege.length - 1]) || direkt;
 }
 
 function ipv6Netz64(ip) {
   // Auf die ersten vier Blöcke kürzen, damit ein /64-Netz nicht beliebig viele Adressen durchprobieren kann
-  const [vorne, hinten = ''] = ip.split('::');
-  const a = vorne ? vorne.split(':') : [];
-  const b = hinten ? hinten.split(':') : [];
-  const voll = ip.includes('::') ? [...a, ...Array(8 - a.length - b.length).fill('0'), ...b] : a;
-  return voll.slice(0, 4).map(t => parseInt(t || '0', 16).toString(16)).join(':') + '::/64';
+  return ipv6Bloecke(ip).slice(0, 4).map(t => t.toString(16)).join(':') + '::/64';
 }
 
 /** Schlüssel für IP-Zähler: IPv4 einzeln, IPv6 je /64-Netz. */
